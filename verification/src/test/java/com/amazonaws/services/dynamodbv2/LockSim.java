@@ -1,0 +1,506 @@
+package com.amazonaws.services.dynamodbv2;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+
+import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+
+import com.amazonaws.services.dynamodbv2.model.LockCurrentlyUnavailableException;
+import com.amazonaws.services.dynamodbv2.model.LockNotGrantedException;
+
+/**
+ * Runs real {@link AmazonDynamoDBLockClient}s against a {@link SimDynamoDb} table in a {@link SimWorld}, and checks
+ * the properties in {@code docs/spec.md} after every step.
+ * <p>
+ * Each client has its own clock and its own faulty connection. Actor threads acquire, hold, heartbeat and release
+ * locks with randomly chosen options, and sometimes keep a stale handle and use it later, or cut their client off from
+ * the table for good (a crash, as far as everyone else can tell).
+ */
+final class LockSim {
+    static final String TABLE = "locks";
+    static final String PK = "key";
+    static final String SK = "sortKey";
+
+    /** The kind of run. Each mode turns on the properties that should hold in it. */
+    enum Mode {
+        /** No faults, short latency, equal clock rates: every property including "a heartbeated lock is kept". */
+        CALM,
+        /** Lost requests and responses, throttling, 500s and 503s, SDK retries, slow calls, crashes. */
+        LOSSY,
+        /** As CALM, but clock rates differ by up to {@code drift}: breaks assumption A2. */
+        DRIFT,
+    }
+
+    static final class Config {
+        Mode mode = Mode.CALM;
+        int clients = 3;
+        int actorsPerClient = 1;
+        int keys = 1;
+        boolean sortKey = false;
+        boolean backgroundHeartbeat = true;
+        long lease = 2000;
+        long heartbeatPeriod = 400;
+        long duration = 30_000;
+        double drift = 0.0;
+        boolean staleHandles = true;
+        boolean sessionMonitors = true;
+        double crashChance = 0.0;
+
+        @Override
+        public String toString() {
+            return "mode=" + mode + " clients=" + clients + " actorsPerClient=" + actorsPerClient + " keys=" + keys + " sortKey="
+                + sortKey + " backgroundHeartbeat=" + backgroundHeartbeat + " lease=" + lease + " period=" + heartbeatPeriod
+                + " duration=" + duration + " drift=" + drift + " staleHandles=" + staleHandles + " sessionMonitors="
+                + sessionMonitors + " crashChance=" + crashChance;
+        }
+    }
+
+    /** Statistics from one run, for coverage checks. */
+    static final class Stats {
+        long acquired;
+        long released;
+        long releaseFalse;
+        long releaseThrew;
+        long acquireFailed;
+        /** Acquisitions that waited at least a lease: taking over a lock nobody released. */
+        long steals;
+        long heartbeatsLost;
+        long staleOps;
+        long crashes;
+        long callbacks;
+        long maxLive;
+        long traceHash;
+        Throwable failure;
+        String trace;
+        String fullTrace;
+
+        @Override
+        public String toString() {
+            return "acquired=" + acquired + " released=" + released + " releaseFalse=" + releaseFalse + " releaseThrew="
+                + releaseThrew + " acquireFailed=" + acquireFailed + " steals=" + steals + " heartbeatsLost=" + heartbeatsLost
+                + " staleOps=" + staleOps + " crashes=" + crashes + " callbacks=" + callbacks;
+        }
+    }
+
+    /** A handle returned by acquireLock, as the oracle tracks it. */
+    private static final class Held {
+        final int client;
+        final LockItem item;
+        final String key;
+        final long acquiredAt;
+        boolean releaseCalled;
+
+        Held(final int client, final LockItem item, final String key, final long acquiredAt) {
+            this.client = client;
+            this.item = item;
+            this.key = key;
+            this.acquiredAt = acquiredAt;
+        }
+
+        @Override
+        public String toString() {
+            return "c" + client + ":" + key + "@" + acquiredAt + "[rvn=" + item.getRecordVersionNumber() + " lookup="
+                + item.getLookupTime() + " lease=" + item.getLeaseDuration() + "]";
+        }
+    }
+
+    private final SimWorld world;
+    private final Config config;
+    private final SimDynamoDb.Table table;
+    private final List<AmazonDynamoDBLockClient> clients = new ArrayList<>();
+    private final List<SimDynamoDb> connections = new ArrayList<>();
+    private final List<SimClock> clocks = new ArrayList<>();
+    private final boolean[] crashed;
+    private final List<Held> held = new ArrayList<>();
+    private final Map<LockItem, Held> byItem = new IdentityHashMap<>();
+    private final Stats stats = new Stats();
+    private long rvnCounter = 0;
+
+    private LockSim(final SimWorld world, final Config config) {
+        this.world = world;
+        this.config = config;
+        this.table = new SimDynamoDb.Table(TABLE, PK, config.sortKey ? SK : null);
+        this.crashed = new boolean[config.clients];
+    }
+
+    /** Picks a random configuration for a mode from the world's seed. */
+    static Config randomConfig(final SimWorld w, final Mode mode) {
+        final Config c = new Config();
+        c.mode = mode;
+        c.clients = (int) w.between(2, 4);
+        c.actorsPerClient = (int) w.between(1, 2);
+        c.keys = (int) w.between(1, 2);
+        c.sortKey = w.chance(0.3);
+        c.backgroundHeartbeat = mode == Mode.CALM || mode == Mode.DRIFT || w.chance(0.8);
+        c.lease = w.between(1000, 4000);
+        c.heartbeatPeriod = w.between(c.lease / 8, c.lease / 3);
+        c.duration = w.between(15_000, 40_000);
+        c.staleHandles = w.chance(0.7);
+        c.sessionMonitors = w.chance(0.5);
+        c.drift = mode == Mode.DRIFT ? 0.02 + 0.08 * w.random.nextDouble() : 0.0;
+        c.crashChance = mode == Mode.LOSSY ? 0.03 : 0.0;
+        return c;
+    }
+
+    /** Runs one simulation and returns its statistics; {@link Stats#failure} is set if a property failed. */
+    static Stats run(final long seed, final Mode mode) throws InterruptedException {
+        final SimWorld w = new SimWorld(seed);
+        return run(w, randomConfig(w, mode));
+    }
+
+    static Stats run(final SimWorld w, final Config config) throws InterruptedException {
+        final LockSim sim = new LockSim(w, config);
+        w.trace("config " + config);
+        w.run(sim::setup, config.duration + 20 * config.lease + 60_000, sim::check);
+        sim.stats.failure = w.failure();
+        sim.stats.traceHash = w.traceHash();
+        sim.stats.fullTrace = w.fullTrace();
+        if (sim.stats.failure != null) {
+            sim.stats.trace = w.recentTrace();
+        }
+        return sim.stats;
+    }
+
+    private SimDynamoDb.Faults faultsFor() {
+        final SimDynamoDb.Faults f = SimDynamoDb.Faults.calm();
+        f.minLatency = 1;
+        f.maxLatency = Math.max(2, this.config.heartbeatPeriod / 20);
+        if (this.config.mode == Mode.LOSSY) {
+            final double level = this.world.random.nextDouble();
+            f.dropRequest = 0.03 * level;
+            f.dropResponse = 0.03 * level;
+            f.throttle = 0.02 * level;
+            f.error500Before = 0.01 * level;
+            f.error500After = 0.01 * level;
+            f.error503 = 0.01 * level;
+            f.slowChance = 0.02 * level;
+            f.maxSlowLatency = this.world.between(this.config.heartbeatPeriod, 2 * this.config.lease);
+            f.attemptTimeout = this.world.between(50, this.config.heartbeatPeriod);
+            f.maxAttempts = (int) this.world.between(1, 4);
+            f.backoff = this.world.between(5, 100);
+        }
+        return f;
+    }
+
+    private void setup() {
+        for (int i = 0; i < this.config.clients; i++) {
+            final int idx = i;
+            final SimDynamoDb conn = new SimDynamoDb(this.world, this.table, "c" + i, faultsFor());
+            final double rate = 1.0 + (this.config.drift == 0 ? 0 : (this.world.random.nextDouble() * 2 - 1) * this.config.drift);
+            final SimClock clock = new SimClock(this.world, this.world.between(0, 1_000_000_000L), rate);
+            final AmazonDynamoDBLockClientOptions.AmazonDynamoDBLockClientOptionsBuilder b =
+                new AmazonDynamoDBLockClientOptions.AmazonDynamoDBLockClientOptionsBuilder(conn, TABLE, "owner-c" + i,
+                    this.world.threadCreator())
+                    .withPartitionKeyName(PK)
+                    .withLeaseDuration(this.config.lease)
+                    .withHeartbeatPeriod(this.config.heartbeatPeriod)
+                    .withTimeUnit(TimeUnit.MILLISECONDS)
+                    .withCreateHeartbeatBackgroundThread(this.config.backgroundHeartbeat)
+                    .withClock(clock)
+                    .withRecordVersionNumberGenerator(() -> "c" + idx + "-" + (this.rvnCounter++));
+            if (this.config.sortKey) {
+                b.withSortKeyName(SK);
+            }
+            this.connections.add(conn);
+            this.clocks.add(clock);
+            this.clients.add(new AmazonDynamoDBLockClient(b.build()));
+            this.world.trace("client c" + i + " rate=" + rate);
+        }
+        for (int i = 0; i < this.config.clients; i++) {
+            for (int a = 0; a < this.config.actorsPerClient; a++) {
+                final int idx = i;
+                this.world.startActor("c" + i + "a" + a, () -> actor(idx));
+            }
+        }
+    }
+
+    private String keyName(final int k) {
+        return "k" + k;
+    }
+
+    private String keyId(final String pk) {
+        return this.config.sortKey ? pk + "/s" : pk;
+    }
+
+    private void sleep(final long ms) {
+        try {
+            this.world.sleep(ms);
+        } catch (final InterruptedException e) {
+            throw new AssertionError("actor interrupted", e);
+        }
+    }
+
+    private static boolean expectedException(final Throwable t) {
+        return t instanceof LockNotGrantedException || t instanceof LockCurrentlyUnavailableException || t instanceof SdkException;
+    }
+
+    /** One actor: a loop of acquire, hold, release, with random options. */
+    private void actor(final int c) {
+        final AmazonDynamoDBLockClient client = this.clients.get(c);
+        final List<LockItem> stale = new ArrayList<>();
+        while (this.world.now() < this.config.duration && !this.crashed[c]) {
+            sleep(this.world.between(0, this.config.lease / 2));
+            if (this.crashed[c]) {
+                break;
+            }
+            if (this.config.crashChance > 0 && this.world.chance(this.config.crashChance)) {
+                crash(c);
+                break;
+            }
+            if (!stale.isEmpty() && this.world.chance(0.3)) {
+                useStale(c, client, stale.remove((int) this.world.between(0, stale.size() - 1)));
+                continue;
+            }
+            final String pk = keyName((int) this.world.between(0, this.config.keys - 1));
+            final LockItem item = acquire(c, client, pk);
+            if (item == null) {
+                continue;
+            }
+            hold(c, client, item);
+            if (this.crashed[c]) {
+                break;
+            }
+            if (this.config.staleHandles && this.world.chance(0.15)) {
+                // Drop the handle without releasing it, and maybe use it much later.
+                this.world.trace("abandon " + this.byItem.get(item));
+                stale.add(item);
+                continue;
+            }
+            release(c, client, item);
+            if (this.config.staleHandles && this.world.chance(0.2)) {
+                stale.add(item);
+            }
+        }
+    }
+
+    private void crash(final int c) {
+        this.crashed[c] = true;
+        this.connections.get(c).faults.partitioned = true;
+        this.stats.crashes++;
+        this.world.trace("crash c" + c + " (cut off from the table)");
+    }
+
+    private LockItem acquire(final int c, final AmazonDynamoDBLockClient client, final String pk) {
+        final AcquireLockOptions.AcquireLockOptionsBuilder o = AcquireLockOptions.builder(pk)
+            .withTimeUnit(TimeUnit.MILLISECONDS)
+            .withRefreshPeriod(this.world.between(this.config.lease / 10, this.config.lease / 2))
+            .withAdditionalTimeToWaitForLock(this.world.between(0, 2 * this.config.lease))
+            .withDeleteLockOnRelease(this.world.chance(0.5))
+            .withReplaceData(this.world.chance(0.5))
+            .withShouldSkipBlockingWait(this.world.chance(0.3))
+            .withReentrant(this.world.chance(0.2))
+            .withUpdateExistingLockRecord(this.world.chance(0.3))
+            .withAcquireReleasedLocksConsistently(this.world.chance(0.5))
+            .withAcquireOnlyIfLockAlreadyExists(this.world.chance(0.05));
+        if (this.config.sortKey) {
+            o.withSortKey("s");
+        }
+        if (this.world.chance(0.5)) {
+            o.withData(ByteBuffer.wrap(("d" + c + "@" + this.world.now()).getBytes(StandardCharsets.UTF_8)));
+        }
+        if (this.config.sessionMonitors && this.world.chance(0.5)) {
+            final long safe = this.world.between(this.config.heartbeatPeriod + 1, this.config.lease - 1);
+            o.withSessionMonitor(safe, Optional.of(() -> {
+                synchronized (this.stats) {
+                    this.stats.callbacks++;
+                }
+            }));
+        }
+        final AcquireLockOptions options = o.build();
+        final long start = this.world.now();
+        try {
+            this.world.trace("acquire " + pk + " skip=" + options.shouldSkipBlockingWait() + " reentrant=" + options.getReentrant()
+                + " update=" + options.getUpdateExistingLockRecord() + " delete=" + options.getDeleteLockOnRelease());
+            final LockItem item = client.acquireLock(options);
+            final Held existing = this.byItem.get(item);
+            if (existing != null) {
+                this.world.trace("acquired again (reentrant) " + existing);
+                return item;
+            }
+            final Held h = new Held(c, item, keyId(pk), this.world.now());
+            this.held.add(h);
+            this.byItem.put(item, h);
+            this.stats.acquired++;
+            if (this.world.now() - start >= this.config.lease) {
+                this.stats.steals++; // waited out another holder's lease
+            }
+            this.world.trace("acquired " + h);
+            check();
+            return item;
+        } catch (final InterruptedException e) {
+            throw new AssertionError(e);
+        } catch (final RuntimeException e) {
+            if (!expectedException(e)) {
+                this.world.fail(new AssertionError("acquireLock threw an unexpected exception", e));
+            }
+            this.stats.acquireFailed++;
+            this.world.trace("acquire " + pk + " failed: " + e.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private Map<String, AttributeValue> key(final String pk) {
+        final Map<String, AttributeValue> k = new java.util.HashMap<>();
+        k.put(PK, AttributeValue.builder().s(pk).build());
+        if (this.config.sortKey) {
+            k.put(SK, AttributeValue.builder().s("s").build());
+        }
+        return k;
+    }
+
+    private void hold(final int c, final AmazonDynamoDBLockClient client, final LockItem item) {
+        final int steps = (int) this.world.between(1, 4);
+        for (int i = 0; i < steps && !this.crashed[c]; i++) {
+            if (this.config.backgroundHeartbeat) {
+                sleep(this.world.between(0, this.config.lease));
+            } else {
+                sleep(this.world.between(0, this.config.heartbeatPeriod));
+            }
+            if (!this.config.backgroundHeartbeat || this.world.chance(0.1)) {
+                heartbeat(c, client, item);
+            } else if (this.world.chance(0.05)) {
+                try {
+                    item.ensure(this.world.between(this.config.heartbeatPeriod, 2 * this.config.lease), TimeUnit.MILLISECONDS);
+                    this.world.trace("ensure ok " + this.byItem.get(item));
+                } catch (final RuntimeException e) {
+                    if (!expectedException(e)) {
+                        this.world.fail(new AssertionError("ensure threw an unexpected exception", e));
+                    }
+                    this.world.trace("ensure failed: " + e.getClass().getSimpleName());
+                }
+            }
+        }
+    }
+
+    private void heartbeat(final int c, final AmazonDynamoDBLockClient client, final LockItem item) {
+        try {
+            if (this.world.chance(0.2)) {
+                client.sendHeartbeat(SendHeartbeatOptions.builder(item)
+                    .withData(ByteBuffer.wrap(("hb" + c + "@" + this.world.now()).getBytes(StandardCharsets.UTF_8))).build());
+            } else {
+                client.sendHeartbeat(item);
+            }
+            this.world.trace("heartbeat ok " + this.byItem.get(item));
+        } catch (final RuntimeException e) {
+            if (!expectedException(e)) {
+                this.world.fail(new AssertionError("sendHeartbeat threw an unexpected exception", e));
+            }
+            this.stats.heartbeatsLost++;
+            this.world.trace("heartbeat failed " + this.byItem.get(item) + ": " + e.getClass().getSimpleName());
+        }
+    }
+
+    private void release(final int c, final AmazonDynamoDBLockClient client, final LockItem item) {
+        final Held h = this.byItem.get(item);
+        final boolean delete = this.world.chance(0.5) ? item.getDeleteLockItemOnClose() : this.world.chance(0.5);
+        final ReleaseLockOptions.ReleaseLockOptionsBuilder o = ReleaseLockOptions.builder(item).withDeleteLock(delete)
+            .withBestEffort(this.world.chance(0.3));
+        if (!delete && this.world.chance(0.3)) {
+            o.withData(ByteBuffer.wrap(("rel" + c + "@" + this.world.now()).getBytes(StandardCharsets.UTF_8)));
+        }
+        final String rvn = item.getRecordVersionNumber();
+        if (h != null) {
+            h.releaseCalled = true;
+        }
+        try {
+            this.world.trace("release " + h + " delete=" + delete);
+            final boolean ok = client.releaseLock(o.build());
+            this.world.trace("release " + h + " -> " + ok);
+            final SimDynamoDb conn = this.connections.get(c);
+            if (ok) {
+                this.stats.released++;
+                // P2: a successful release leaves the handle expired and the record free.
+                if (!item.isExpired()) {
+                    this.world.fail(new AssertionError("P2: releaseLock returned true but the handle is not expired: " + h));
+                }
+                final Map<String, AttributeValue> now = this.table.get(this.table.id(key(item.getPartitionKey())));
+                if (now != null && !now.containsKey("isReleased") && rvn.equals(now.get("recordVersionNumber").s())) {
+                    this.world.fail(new AssertionError("P2: releaseLock returned true but the record is still held: " + h));
+                }
+            } else {
+                this.stats.releaseFalse++;
+                // P3: false means someone else had the lock, so this call changed nothing.
+                if (conn.lastCallApplied()) {
+                    this.world.fail(new AssertionError("P3: releaseLock returned false but its own write took effect: " + h));
+                }
+            }
+        } catch (final RuntimeException e) {
+            if (!expectedException(e)) {
+                this.world.fail(new AssertionError("releaseLock threw an unexpected exception", e));
+            }
+            this.stats.releaseThrew++;
+            this.world.trace("release " + h + " threw " + e.getClass().getSimpleName());
+        }
+        check();
+    }
+
+    private void useStale(final int c, final AmazonDynamoDBLockClient client, final LockItem item) {
+        this.stats.staleOps++;
+        final Held h = this.byItem.get(item);
+        final double r = this.world.random.nextDouble();
+        try {
+            if (r < 0.4) {
+                this.world.trace("stale release " + h);
+                final boolean ok = client.releaseLock(item);
+                this.world.trace("stale release -> " + ok);
+                if (h != null) {
+                    h.releaseCalled = true;
+                }
+            } else if (r < 0.7) {
+                this.world.trace("stale close " + h);
+                item.close();
+                if (h != null) {
+                    h.releaseCalled = true;
+                }
+            } else {
+                this.world.trace("stale heartbeat " + h);
+                client.sendHeartbeat(item);
+                this.world.trace("stale heartbeat ok");
+            }
+        } catch (final RuntimeException e) {
+            if (!expectedException(e)) {
+                this.world.fail(new AssertionError("stale-handle operation threw an unexpected exception", e));
+            }
+            this.world.trace("stale op threw " + e.getClass().getSimpleName());
+        }
+        check();
+    }
+
+    /** Checks the properties that must hold at every instant. Runs on the driver or an actor, never concurrently. */
+    private void check() {
+        if (this.world.failure() != null) {
+            return;
+        }
+        // P1: at most one live handle per lock.
+        final Map<String, List<Held>> live = new java.util.TreeMap<>();
+        for (final Held h : this.held) {
+            if (!h.item.isExpired()) {
+                live.computeIfAbsent(h.key, k -> new ArrayList<>()).add(h);
+            }
+        }
+        for (final Map.Entry<String, List<Held>> e : live.entrySet()) {
+            this.stats.maxLive = Math.max(this.stats.maxLive, e.getValue().size());
+            if (e.getValue().size() > 1) {
+                this.world.fail(new AssertionError("P1: lock " + e.getKey() + " has " + e.getValue().size()
+                    + " live handles at once: " + e.getValue()));
+                return;
+            }
+        }
+        // P5: with no faults, a lock that the background thread heartbeats stays held until it is released.
+        if (this.config.mode == Mode.CALM && this.config.backgroundHeartbeat) {
+            for (final Held h : this.held) {
+                if (!h.releaseCalled && !this.crashed[h.client] && h.item.isExpired()) {
+                    this.world.fail(new AssertionError("P5: a heartbeated lock expired before release, with no faults: " + h));
+                    return;
+                }
+            }
+        }
+    }
+}

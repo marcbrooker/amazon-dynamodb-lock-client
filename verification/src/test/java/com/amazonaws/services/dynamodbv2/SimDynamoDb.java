@@ -1,0 +1,383 @@
+package com.amazonaws.services.dynamodbv2;
+
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+
+import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
+import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.DeleteItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.ProvisionedThroughputExceededException;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.PutItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse;
+import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
+
+/**
+ * A fake DynamoDB for a {@link SimWorld}: one linearizable table ({@link Table}) shared by many connections
+ * ({@link SimDynamoDb}), each with its own faults.
+ * <p>
+ * A call models what the AWS SDK does around one API call: up to {@code maxAttempts} attempts, each of which travels
+ * to the table (taking simulated time), may be applied atomically, and travels back. An attempt can fail before it is
+ * applied (lost request, throttling, 500, 503) or after (lost response, 500), and the SDK then retries it. So a
+ * caller can see a ConditionalCheckFailedException for a write that its own earlier attempt applied, or an exception
+ * for a write that took effect, exactly as with the real SDK.
+ */
+final class SimDynamoDb implements DynamoDbClient {
+
+    /** Per-attempt fault probabilities and timing for one connection. All times in global milliseconds. */
+    static final class Faults {
+        double dropRequest;
+        double dropResponse;
+        double throttle;
+        double error500Before;
+        double error500After;
+        double error503;
+        long minLatency = 1;
+        long maxLatency = 10;
+        double slowChance;
+        long maxSlowLatency = 0;
+        long attemptTimeout = 200;
+        int maxAttempts = 1;
+        long backoff = 25;
+        /** When true every attempt is lost: the client is cut off from the table. */
+        volatile boolean partitioned;
+
+        static Faults calm() {
+            return new Faults();
+        }
+    }
+
+    /** The table: items by key, plus a little history for the oracle. */
+    static final class Table {
+        final String name;
+        final String partitionKeyName;
+        final String sortKeyName; // null if none
+        private final Map<String, Map<String, AttributeValue>> items = new TreeMap<>();
+        long writes;
+
+        Table(final String name, final String partitionKeyName, final String sortKeyName) {
+            this.name = name;
+            this.partitionKeyName = partitionKeyName;
+            this.sortKeyName = sortKeyName;
+        }
+
+        Set<String> keyNames() {
+            final Set<String> s = new HashSet<>();
+            s.add(this.partitionKeyName);
+            if (this.sortKeyName != null) {
+                s.add(this.sortKeyName);
+            }
+            return s;
+        }
+
+        String id(final Map<String, AttributeValue> key) {
+            final Set<String> names = keyNames();
+            if (!key.keySet().containsAll(names) || (key.size() != names.size() && !key.keySet().containsAll(names))) {
+                throw new SimExpressions.Invalid("The provided key element does not match the schema");
+            }
+            final AttributeValue pk = key.get(this.partitionKeyName);
+            final AttributeValue sk = this.sortKeyName == null ? null : key.get(this.sortKeyName);
+            if (pk == null || pk.s() == null || (this.sortKeyName != null && (sk == null || sk.s() == null))) {
+                throw new SimExpressions.Invalid("The provided key element does not match the schema");
+            }
+            return pk.s().length() + ":" + pk.s() + (sk == null ? "" : "/" + sk.s());
+        }
+
+        Map<String, AttributeValue> keyOf(final Map<String, AttributeValue> item) {
+            final Map<String, AttributeValue> k = new HashMap<>();
+            for (final String n : keyNames()) {
+                k.put(n, item.get(n));
+            }
+            return k;
+        }
+
+        /** A copy of the item, or null. */
+        Map<String, AttributeValue> get(final String id) {
+            final Map<String, AttributeValue> i = this.items.get(id);
+            return i == null ? null : new HashMap<>(i);
+        }
+
+        Map<String, Map<String, AttributeValue>> snapshot() {
+            return Collections.unmodifiableMap(this.items);
+        }
+    }
+
+    /** What happens to one attempt. */
+    enum Fault { NONE, DROP_REQUEST, DROP_RESPONSE, THROTTLE, E500_BEFORE, E500_AFTER, E503 }
+
+    /* Faults for the next attempts, used before any random fault; for scripted scenario tests. */
+    private final java.util.ArrayDeque<Fault> script = new java.util.ArrayDeque<>();
+
+    /** Makes the next attempts (of any call on this connection) have these faults, in order. */
+    void script(final Fault... faults) {
+        this.script.addAll(java.util.Arrays.asList(faults));
+    }
+
+    private final SimWorld world;
+    private final Table table;
+    final String name;
+    final Faults faults;
+    /* Whether any attempt of the last call made on each thread was applied to the table. */
+    private final ThreadLocal<Boolean> lastCallApplied = ThreadLocal.withInitial(() -> false);
+    long calls;
+
+    SimDynamoDb(final SimWorld world, final Table table, final String name, final Faults faults) {
+        this.world = world;
+        this.table = table;
+        this.name = name;
+        this.faults = faults;
+    }
+
+    /** Whether the last call this thread made had at least one attempt applied to the table. */
+    boolean lastCallApplied() {
+        return this.lastCallApplied.get();
+    }
+
+    @Override
+    public String serviceName() {
+        return "dynamodb";
+    }
+
+    @Override
+    public void close() {
+    }
+
+    private interface Apply<R> {
+        R apply();
+    }
+
+    private Fault pick(final boolean write) {
+        final Faults f = this.faults;
+        if (f.partitioned) {
+            return Fault.DROP_REQUEST;
+        }
+        if (!this.script.isEmpty()) {
+            return this.script.removeFirst();
+        }
+        final double r = this.world.random.nextDouble();
+        double acc = 0;
+        if (r < (acc += f.dropRequest)) {
+            return Fault.DROP_REQUEST;
+        }
+        if (r < (acc += f.dropResponse)) {
+            return Fault.DROP_RESPONSE;
+        }
+        if (r < (acc += f.throttle)) {
+            return Fault.THROTTLE;
+        }
+        if (r < (acc += f.error500Before)) {
+            return Fault.E500_BEFORE;
+        }
+        if (write && r < (acc += f.error500After)) {
+            return Fault.E500_AFTER;
+        }
+        if (r < (acc += f.error503)) {
+            return Fault.E503;
+        }
+        return Fault.NONE;
+    }
+
+    private long latency() {
+        final Faults f = this.faults;
+        if (f.slowChance > 0 && this.world.chance(f.slowChance)) {
+            return this.world.between(f.maxLatency, Math.max(f.maxLatency, f.maxSlowLatency));
+        }
+        return this.world.between(f.minLatency, f.maxLatency);
+    }
+
+    private void pause(final long ms) {
+        try {
+            this.world.sleep(ms);
+        } catch (final InterruptedException e) {
+            // The SDK turns an interrupt during a call into an AbortedException (an SdkClientException).
+            Thread.currentThread().interrupt();
+            throw SdkClientException.builder().message("Thread was interrupted").cause(e).build();
+        }
+    }
+
+    private static DynamoDbException serviceError(final int status, final String code) {
+        return (DynamoDbException) DynamoDbException.builder().statusCode(status)
+            .awsErrorDetails(AwsErrorDetails.builder().errorCode(code).errorMessage(code).build())
+            .message(code).build();
+    }
+
+    private <R> R call(final String op, final String what, final boolean write, final Apply<R> apply) {
+        this.calls++;
+        this.lastCallApplied.set(false);
+        RuntimeException last = null;
+        for (int attempt = 1; attempt <= Math.max(1, this.faults.maxAttempts); attempt++) {
+            if (attempt > 1) {
+                pause(this.world.between(0, this.faults.backoff));
+            }
+            final Fault fault = pick(write);
+            final long out = latency();
+            if (fault == Fault.DROP_REQUEST) {
+                pause(Math.max(out, this.faults.attemptTimeout));
+                this.world.trace(this.name + " " + op + " " + what + " attempt " + attempt + " lost request");
+                last = SdkClientException.builder().message("simulated: request lost (attempt timeout)").build();
+                continue;
+            }
+            pause(out);
+            if (fault == Fault.THROTTLE) {
+                this.world.trace(this.name + " " + op + " " + what + " attempt " + attempt + " throttled");
+                last = ProvisionedThroughputExceededException.builder().statusCode(400).message("simulated throttle")
+                    .awsErrorDetails(AwsErrorDetails.builder().errorCode("ProvisionedThroughputExceededException").build()).build();
+                pause(latency());
+                continue;
+            }
+            if (fault == Fault.E500_BEFORE) {
+                this.world.trace(this.name + " " + op + " " + what + " attempt " + attempt + " 500 before apply");
+                last = serviceError(500, "InternalServerError");
+                pause(latency());
+                continue;
+            }
+            if (fault == Fault.E503) {
+                this.world.trace(this.name + " " + op + " " + what + " attempt " + attempt + " 503");
+                last = serviceError(503, "ServiceUnavailable");
+                pause(latency());
+                continue;
+            }
+            // The attempt reaches the table: apply it atomically.
+            R result;
+            RuntimeException error = null;
+            try {
+                result = apply.apply();
+                if (write) {
+                    this.lastCallApplied.set(true);
+                    this.table.writes++;
+                }
+                this.world.trace(this.name + " " + op + " " + what + " attempt " + attempt + " applied");
+            } catch (final ConditionalCheckFailedException e) {
+                result = null;
+                error = e;
+                this.world.trace(this.name + " " + op + " " + what + " attempt " + attempt + " condition failed");
+            } catch (final SimExpressions.Invalid e) {
+                // A malformed request is a bug in the client, never a fault to tolerate.
+                this.world.fail(new AssertionError("DynamoDB would reject " + op + " " + what + ": " + e.getMessage(), e));
+                throw serviceError(400, "ValidationException");
+            }
+            final long back = latency();
+            if (fault == Fault.DROP_RESPONSE) {
+                pause(Math.max(back, this.faults.attemptTimeout - out));
+                this.world.trace(this.name + " " + op + " " + what + " attempt " + attempt + " lost response");
+                last = SdkClientException.builder().message("simulated: response lost (attempt timeout)").build();
+                continue;
+            }
+            pause(back);
+            if (fault == Fault.E500_AFTER) {
+                this.world.trace(this.name + " " + op + " " + what + " attempt " + attempt + " 500 after apply");
+                last = serviceError(500, "InternalServerError");
+                continue;
+            }
+            if (error != null) {
+                throw error; // not retried by the SDK
+            }
+            return result;
+        }
+        throw last;
+    }
+
+    private static ConditionalCheckFailedException ccf() {
+        return (ConditionalCheckFailedException) ConditionalCheckFailedException.builder().statusCode(400)
+            .awsErrorDetails(AwsErrorDetails.builder().errorCode("ConditionalCheckFailedException").build())
+            .message("The conditional request failed").build();
+    }
+
+    private void checkTable(final String tableName) {
+        if (!this.table.name.equals(tableName)) {
+            throw new SimExpressions.Invalid("Requested resource not found: " + tableName);
+        }
+    }
+
+    private static String show(final Map<String, AttributeValue> key) {
+        final StringBuilder b = new StringBuilder();
+        for (final Map.Entry<String, AttributeValue> e : new TreeMap<>(key).entrySet()) {
+            b.append(e.getValue().s());
+        }
+        return b.toString();
+    }
+
+    @Override
+    public GetItemResponse getItem(final GetItemRequest request) {
+        return call("get", show(request.key()), false, () -> {
+            checkTable(request.tableName());
+            if (!Boolean.TRUE.equals(request.consistentRead())) {
+                // Eventually consistent reads could return stale items; the client must never use them.
+                throw new SimExpressions.Invalid("lock client issued an eventually consistent read");
+            }
+            final Map<String, AttributeValue> item = this.table.get(this.table.id(request.key()));
+            return item == null ? GetItemResponse.builder().build() : GetItemResponse.builder().item(item).build();
+        });
+    }
+
+    @Override
+    public PutItemResponse putItem(final PutItemRequest request) {
+        return call("put", show(this.table.keyOf(request.item())), true, () -> {
+            checkTable(request.tableName());
+            final String id = this.table.id(this.table.keyOf(request.item()));
+            final Map<String, AttributeValue> existing = this.table.get(id);
+            final SimExpressions.Context ctx = new SimExpressions.Context(request.expressionAttributeNames(),
+                request.expressionAttributeValues());
+            final boolean ok = request.conditionExpression() == null
+                || SimExpressions.condition(request.conditionExpression(), ctx, existing);
+            ctx.checkAllUsed();
+            if (!ok) {
+                throw ccf();
+            }
+            this.table.items.put(id, new HashMap<>(request.item()));
+            return PutItemResponse.builder().build();
+        });
+    }
+
+    @Override
+    public UpdateItemResponse updateItem(final UpdateItemRequest request) {
+        return call("update", show(request.key()), true, () -> {
+            checkTable(request.tableName());
+            final String id = this.table.id(request.key());
+            final Map<String, AttributeValue> existing = this.table.get(id);
+            final SimExpressions.Context ctx = new SimExpressions.Context(request.expressionAttributeNames(),
+                request.expressionAttributeValues());
+            final boolean ok = request.conditionExpression() == null
+                || SimExpressions.condition(request.conditionExpression(), ctx, existing);
+            final Map<String, AttributeValue> base = existing == null ? new HashMap<>(request.key()) : existing;
+            final Map<String, AttributeValue> updated = SimExpressions.update(request.updateExpression(), ctx, base,
+                this.table.keyNames());
+            ctx.checkAllUsed();
+            if (!ok) {
+                throw ccf();
+            }
+            this.table.items.put(id, updated);
+            return UpdateItemResponse.builder().build();
+        });
+    }
+
+    @Override
+    public DeleteItemResponse deleteItem(final DeleteItemRequest request) {
+        return call("delete", show(request.key()), true, () -> {
+            checkTable(request.tableName());
+            final String id = this.table.id(request.key());
+            final Map<String, AttributeValue> existing = this.table.get(id);
+            final SimExpressions.Context ctx = new SimExpressions.Context(request.expressionAttributeNames(),
+                request.expressionAttributeValues());
+            final boolean ok = request.conditionExpression() == null
+                || SimExpressions.condition(request.conditionExpression(), ctx, existing);
+            ctx.checkAllUsed();
+            if (!ok) {
+                throw ccf();
+            }
+            this.table.items.remove(id);
+            return DeleteItemResponse.builder().build();
+        });
+    }
+}
