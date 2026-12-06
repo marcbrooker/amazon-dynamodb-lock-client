@@ -33,6 +33,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
@@ -43,7 +44,6 @@ import org.apache.commons.logging.LogFactory;
 import com.amazonaws.services.dynamodbv2.GetLockOptions.GetLockOptionsBuilder;
 import com.amazonaws.services.dynamodbv2.model.LockNotGrantedException;
 import com.amazonaws.services.dynamodbv2.model.LockTableDoesNotExistException;
-import com.amazonaws.services.dynamodbv2.util.LockClientUtils;
 import software.amazon.awssdk.annotations.ThreadSafe;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
@@ -241,6 +241,10 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
     private final Optional<Thread> backgroundThread;
     private final Function<String, ThreadFactory> namedThreadCreator;
     private volatile boolean shuttingDown = false;
+    /* The source of time and waiting; package-private so LockItem can read the same clock. */
+    final LockClock clock;
+    /* null means random UUIDs. */
+    private final Supplier<String> recordVersionNumberGenerator;
 
     /*
      * A lock read from DynamoDB starts its local expiration clock at the time of that read, so a freshly-read LockItem can never
@@ -263,8 +267,8 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
             return this.recordVersionNumber.equals(lockItem.getRecordVersionNumber());
         }
 
-        private boolean isExpired() {
-            return LockClientUtils.INSTANCE.millisecondTime() - this.lookupTimeInMilliseconds > this.leaseDurationInMilliseconds;
+        private boolean isExpired(final long now) {
+            return now - this.lookupTimeInMilliseconds > this.leaseDurationInMilliseconds;
         }
 
         private boolean isOlderThan(final long now, final long ageInMilliseconds) {
@@ -315,6 +319,8 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
         this.namedThreadCreator = amazonDynamoDBLockClientOptions.getNamedThreadCreator();
         this.holdLockOnServiceUnavailable = amazonDynamoDBLockClientOptions.getHoldLockOnServiceUnavailable();
         this.maxLockObservationCacheSize = amazonDynamoDBLockClientOptions.getMaxLockObservationCacheSize();
+        this.clock = Objects.requireNonNull(amazonDynamoDBLockClientOptions.getClock(), "Clock cannot be null");
+        this.recordVersionNumberGenerator = amazonDynamoDBLockClientOptions.getRecordVersionNumberGenerator();
 
         if (amazonDynamoDBLockClientOptions.getCreateHeartbeatBackgroundThread()) {
             if (this.leaseDurationInMilliseconds < 2 * this.heartbeatPeriodInMilliseconds) {
@@ -484,7 +490,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
         if (sessionMonitor.isPresent()) {
             sessionMonitorArgsValidate(sessionMonitor.get().getSafeTimeMillis(), this.heartbeatPeriodInMilliseconds, this.leaseDurationInMilliseconds);
         }
-        final long currentTimeMillis = LockClientUtils.INSTANCE.millisecondTime();
+        final long currentTimeMillis = this.clock.millisecondTime();
 
         /*
          * This is the lock we are trying to acquire. If it already exists, then we can try to steal it if it does not get updated
@@ -603,17 +609,17 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                     logger.warn("Could not acquire lock because of a client side failure in talking to DDB", sdkClientException);
                 }
             } catch (final LockNotGrantedException x) {
-                if (LockClientUtils.INSTANCE.millisecondTime() - currentTimeMillis > millisecondsToWait) {
+                if (this.clock.millisecondTime() - currentTimeMillis > millisecondsToWait) {
                     logger.debug("This client waited more than millisecondsToWait=" + millisecondsToWait
                         + " ms since the beginning of this acquire call.", x);
                     throw x;
                 }
             }
-            if (LockClientUtils.INSTANCE.millisecondTime() - currentTimeMillis > millisecondsToWait) {
-                throw new LockNotGrantedException("Didn't acquire lock after sleeping for " + (LockClientUtils.INSTANCE.millisecondTime() - currentTimeMillis) + " milliseconds");
+            if (this.clock.millisecondTime() - currentTimeMillis > millisecondsToWait) {
+                throw new LockNotGrantedException("Didn't acquire lock after sleeping for " + (this.clock.millisecondTime() - currentTimeMillis) + " milliseconds");
             }
             logger.trace("Sleeping for a refresh period of " + refreshPeriodInMilliseconds + " ms");
-            Thread.sleep(refreshPeriodInMilliseconds);
+            this.clock.sleep(refreshPeriodInMilliseconds);
         }
     }
 
@@ -634,7 +640,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
         final String id = lockFromDynamoDB.getUniqueIdentifier();
         final LockObservation cachedLock = notMyLocks.get(id);
         if (cachedLock != null && cachedLock.isSameRecordVersion(lockFromDynamoDB)) {
-            return cachedLock.isExpired();
+            return cachedLock.isExpired(this.clock.millisecondTime());
         }
 
         if (this.notMyLocks.size() >= this.maxLockObservationCacheSize) {
@@ -645,7 +651,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
     }
 
     private void evictNotMyLocks() {
-        final long now = LockClientUtils.INSTANCE.millisecondTime();
+        final long now = this.clock.millisecondTime();
         for (Entry<String, LockObservation> entry : this.notMyLocks.entrySet()) {
             final LockObservation observation = entry.getValue();
             if (observation.isOlderThan(now, observation.leaseDurationInMilliseconds * 2)) {
@@ -766,7 +772,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
 
     private LockItem updateItemAndStartSessionMonitor(AcquireLockOptions options, String key, Optional<String> sortKey, boolean deleteLockOnRelease,
                                                       Optional<SessionMonitor> sessionMonitor, Optional<ByteBuffer> newLockData, String recordVersionNumber, UpdateItemRequest updateItemRequest) {
-        final long lastUpdatedTime = LockClientUtils.INSTANCE.millisecondTime();
+        final long lastUpdatedTime = this.clock.millisecondTime();
         this.dynamoDB.updateItem(updateItemRequest);
         final LockItem lockItem =
                 new LockItem(this, key, sortKey, newLockData, deleteLockOnRelease, this.ownerName, this.leaseDurationInMilliseconds, lastUpdatedTime,
@@ -834,7 +840,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
 
     private LockItem putLockItemAndStartSessionMonitor(AcquireLockOptions options, String key, Optional<String> sortKey, boolean deleteLockOnRelease,
         Optional<SessionMonitor> sessionMonitor, Optional<ByteBuffer> newLockData, String recordVersionNumber, PutItemRequest putItemRequest) {
-        final long lastUpdatedTime = LockClientUtils.INSTANCE.millisecondTime();
+        final long lastUpdatedTime = this.clock.millisecondTime();
         this.dynamoDB.putItem(putItemRequest);
 
         final LockItem lockItem =
@@ -1110,7 +1116,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
          * not expiring the lock, so they don't start counting until after the
          * call to DynamoDB succeeds
          */
-        final long lookupTime = LockClientUtils.INSTANCE.millisecondTime();
+        final long lookupTime = this.clock.millisecondTime();
         final LockItem lockItem =
             new LockItem(this,
                 options.getPartitionKey(),
@@ -1293,7 +1299,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                     .expressionAttributeValues(expressionAttributeValues).build();
 
             try {
-                final long lastUpdateOfLock = LockClientUtils.INSTANCE.millisecondTime();
+                final long lastUpdateOfLock = this.clock.millisecondTime();
                 this.dynamoDB.updateItem(updateItemRequest);
                 lockItem.updateRecordVersionNumber(recordVersionNumber, lastUpdateOfLock, leaseDurationToEnsureInMilliseconds);
                 if (deleteData) {
@@ -1314,7 +1320,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                     // For systems which should always hold a lock on an item and it is okay for multiple threads to hold the lock,
                     // the lookUpTime of local state can be updated to make it believe that it still has the lock.
                     logger.info("DynamoDB Service Unavailable. Holding the lock.");
-                    lockItem.updateLookUpTime(LockClientUtils.INSTANCE.millisecondTime());
+                    lockItem.updateLookUpTime(this.clock.millisecondTime());
                 } else {
                     throw awsServiceException;
                 }
@@ -1346,7 +1352,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                 if (this.shuttingDown) {
                     throw new InterruptedException(); // sometimes libraries wrap interrupted and other exceptions
                 }
-                final long timeWorkBegins = LockClientUtils.INSTANCE.millisecondTime();
+                final long timeWorkBegins = this.clock.millisecondTime();
                 final Map<String, LockItem> workingCopyOfLocks = new HashMap<>(this.locks);
                 for (final Entry<String, LockItem> lockEntry : workingCopyOfLocks.entrySet()) {
                     try {
@@ -1357,14 +1363,14 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                         logger.warn("Exception sending heartbeat for " + lockEntry, x);
                     }
                 }
-                final long timeElapsed = LockClientUtils.INSTANCE.millisecondTime() - timeWorkBegins;
+                final long timeElapsed = this.clock.millisecondTime() - timeWorkBegins;
 
                 if (this.shuttingDown) {
                     throw new InterruptedException(); // sometimes libraries wrap interrupted and other exceptions
                 }
 
                 /* If we want to hearbeat every 9 seconds, and it took 3 seconds to send the heartbeats, we only sleep 6 seconds */
-                Thread.sleep(Math.max(this.heartbeatPeriodInMilliseconds - timeElapsed, 0));
+                this.clock.sleep(Math.max(this.heartbeatPeriodInMilliseconds - timeElapsed, 0));
             } catch (final InterruptedException e) {
                 logger.info("Heartbeat thread recieved interrupt, exiting run() (possibly exiting thread)", e);
                 return;
@@ -1427,6 +1433,9 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
      * steal each other's locks.
      */
     private String generateRecordVersionNumber() {
+        if (this.recordVersionNumberGenerator != null) {
+            return this.recordVersionNumberGenerator.get();
+        }
         return UUID.randomUUID().toString();
     }
 
@@ -1483,7 +1492,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                 try {
                     final long millisUntilDangerZone = lock.millisecondsUntilDangerZoneEntered();
                     if (millisUntilDangerZone > 0) {
-                        Thread.sleep(millisUntilDangerZone);
+                        clock.sleep(millisUntilDangerZone);
                     } else {
                         lock.runSessionMonitor();
                         // Only remove this thread's own entry: a newer acquisition may have registered its own monitor

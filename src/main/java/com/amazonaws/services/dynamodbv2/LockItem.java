@@ -16,7 +16,6 @@ package com.amazonaws.services.dynamodbv2;
 
 import com.amazonaws.services.dynamodbv2.model.LockNotGrantedException;
 import com.amazonaws.services.dynamodbv2.model.SessionMonitorNotSetException;
-import com.amazonaws.services.dynamodbv2.util.LockClientUtils;
 import java.io.Closeable;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -244,7 +243,7 @@ public class LockItem implements Closeable {
         if (this.isReleased) {
             return true;
         }
-        return LockClientUtils.INSTANCE.millisecondTime() - this.lookupTime.get() > this.leaseDuration.get();
+        return this.now() - this.lookupTime.get() > this.leaseDuration.get();
     }
 
     /**
@@ -298,9 +297,17 @@ public class LockItem implements Closeable {
             throw new LockNotGrantedException("Lock is released");
         }
         final long leaseDurationToEnsureInMilliseconds = timeUnit.toMillis(leaseDurationToEnsure);
-        if (this.leaseDuration.get() - (LockClientUtils.INSTANCE.millisecondTime() - this.lookupTime.get()) <= leaseDurationToEnsureInMilliseconds) {
+        if (this.leaseDuration.get() - (this.now() - this.lookupTime.get()) <= leaseDurationToEnsureInMilliseconds) {
             this.client.sendHeartbeat(SendHeartbeatOptions.builder(this).withLeaseDurationToEnsure(leaseDurationToEnsure).withTimeUnit(timeUnit).build());
         }
+    }
+
+    /*
+     * The current time on the owning client's clock. A mocked client has no clock, so fall back to the system clock.
+     */
+    private long now() {
+        final LockClock clock = this.client == null ? null : this.client.clock;
+        return (clock == null ? LockClock.SYSTEM : clock).millisecondTime();
     }
 
     /*
@@ -376,7 +383,7 @@ public class LockItem implements Closeable {
         if (this.isReleased) {
             throw new IllegalStateException("Lock is already released");
         }
-        return this.sessionMonitor.get().millisecondsUntilLeaseEntersDangerZone(this.getLookupTime());
+        return this.sessionMonitor.get().millisecondsUntilLeaseEntersDangerZone(this.getLookupTime(), this.now());
     }
 
     /**

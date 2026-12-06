@@ -24,6 +24,7 @@ import java.util.UUID;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * An options class for setting up a lock client with various overrides to the defaults.
@@ -52,6 +53,10 @@ public class AmazonDynamoDBLockClientOptions {
     private final Function<String, ThreadFactory> namedThreadCreator;
     private final Boolean holdLockOnServiceUnavailable;
     private final Integer maxLockObservationCacheSize;
+    /* Test seams, set only from package-private builder methods. */
+    private LockClock clock = LockClock.SYSTEM;
+    /* null means the client's own random UUIDs. */
+    private Supplier<String> recordVersionNumberGenerator = null;
 
 
     /**
@@ -71,6 +76,8 @@ public class AmazonDynamoDBLockClientOptions {
         private Boolean holdLockOnServiceUnavailable;
         private Integer maxLockObservationCacheSize;
         private Function<String, ThreadFactory> namedThreadCreator;
+        private LockClock clock = LockClock.SYSTEM;
+        private Supplier<String> recordVersionNumberGenerator = null;
 
         AmazonDynamoDBLockClientOptionsBuilder(final DynamoDbClient dynamoDBClient, final String tableName) {
             this(dynamoDBClient, tableName,
@@ -213,6 +220,22 @@ public class AmazonDynamoDBLockClientOptions {
             return this;
         }
 
+        /*
+         * Test seam: the source of time and waiting. Package-private, not public API.
+         */
+        AmazonDynamoDBLockClientOptionsBuilder withClock(final LockClock clock) {
+            this.clock = Objects.requireNonNull(clock, "clock must not be null");
+            return this;
+        }
+
+        /*
+         * Test seam: how record version numbers are made. Each value must be unique. Package-private, not public API.
+         */
+        AmazonDynamoDBLockClientOptionsBuilder withRecordVersionNumberGenerator(final Supplier<String> generator) {
+            this.recordVersionNumberGenerator = Objects.requireNonNull(generator, "generator must not be null");
+            return this;
+        }
+
         /**
          * Builds an AmazonDynamoDBLockClientOptions. If required parametes are
          * not set, will throw an IllegalArgumentsException.
@@ -227,9 +250,12 @@ public class AmazonDynamoDBLockClientOptions {
             if (this.maxLockObservationCacheSize <= 0) {
                 throw new IllegalArgumentException("Maximum lock observation cache size must be greater than zero");
             }
-            return new AmazonDynamoDBLockClientOptions(this.dynamoDBClient, this.tableName, this.partitionKeyName, this.sortKeyName, this.ownerName, this.leaseDuration,
-                this.heartbeatPeriod, this.timeUnit, this.createHeartbeatBackgroundThread, this.namedThreadCreator, this.holdLockOnServiceUnavailable,
-                this.maxLockObservationCacheSize);
+            final AmazonDynamoDBLockClientOptions options = new AmazonDynamoDBLockClientOptions(this.dynamoDBClient, this.tableName,
+                this.partitionKeyName, this.sortKeyName, this.ownerName, this.leaseDuration, this.heartbeatPeriod, this.timeUnit,
+                this.createHeartbeatBackgroundThread, this.namedThreadCreator, this.holdLockOnServiceUnavailable, this.maxLockObservationCacheSize);
+            options.clock = this.clock;
+            options.recordVersionNumberGenerator = this.recordVersionNumberGenerator;
+            return options;
         }
 
         @Override
@@ -360,5 +386,14 @@ public class AmazonDynamoDBLockClientOptions {
      */
     Integer getMaxLockObservationCacheSize() {
         return this.maxLockObservationCacheSize;
+    }
+
+    LockClock getClock() {
+        return this.clock;
+    }
+
+    /* null means the client's own random UUIDs. */
+    Supplier<String> getRecordVersionNumberGenerator() {
+        return this.recordVersionNumberGenerator;
     }
 }

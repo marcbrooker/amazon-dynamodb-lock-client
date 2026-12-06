@@ -70,7 +70,14 @@ final class SessionMonitor {
      * time has already passed.
      */
     long millisecondsUntilLeaseEntersDangerZone(final long lastAbsoluteTimeUpdatedMillis) {
-        return lastAbsoluteTimeUpdatedMillis + this.safeTimeWithoutHeartbeatMillis - LockClientUtils.INSTANCE.millisecondTime();
+        return millisecondsUntilLeaseEntersDangerZone(lastAbsoluteTimeUpdatedMillis, LockClientUtils.INSTANCE.millisecondTime());
+    }
+
+    /*
+     * As above, with the current time supplied by the caller (the owning lock client's clock).
+     */
+    long millisecondsUntilLeaseEntersDangerZone(final long lastAbsoluteTimeUpdatedMillis, final long nowMillis) {
+        return lastAbsoluteTimeUpdatedMillis + this.safeTimeWithoutHeartbeatMillis - nowMillis;
     }
 
     /**
