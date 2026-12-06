@@ -322,6 +322,9 @@ final class LockSim {
         }
         final AcquireLockOptions options = o.build();
         final long start = this.world.now();
+        final Map<String, AttributeValue> before = this.table.get(this.table.id(key(pk)));
+        final boolean heldByOther = before != null && !before.containsKey("isReleased");
+        final long readsBefore = this.connections.get(c).readsAnswered();
         try {
             this.world.trace("acquire " + pk + " skip=" + options.shouldSkipBlockingWait() + " reentrant=" + options.getReentrant()
                 + " update=" + options.getUpdateExistingLockRecord() + " delete=" + options.getDeleteLockOnRelease());
@@ -346,6 +349,18 @@ final class LockSim {
         } catch (final RuntimeException e) {
             if (!expectedException(e)) {
                 this.world.fail(new AssertionError("acquireLock threw an unexpected exception", e));
+            }
+            // P6: "acquireLock/tryAcquireLock will always poll DynamoDB for at least the leaseDuration period before
+            // giving up, unless shouldSkipBlockingWait is true" (README). Checked when the lock was held, unchanged,
+            // for the whole call and the caller read it at least once.
+            final long waited = this.world.now() - start;
+            if (e instanceof LockNotGrantedException && !(e instanceof LockCurrentlyUnavailableException)
+                && !options.shouldSkipBlockingWait() && !options.getAcquireOnlyIfLockAlreadyExists() && heldByOther
+                && this.connections.get(c).readsAnswered() > readsBefore // it saw the lock
+                && before.equals(this.table.get(this.table.id(key(pk)))) // nobody wrote it meanwhile
+                && waited < Long.parseLong(before.get("leaseDuration").s())) {
+                this.world.fail(new AssertionError("P6: acquireLock gave up after " + waited + " ms, less than the lease "
+                    + before.get("leaseDuration").s() + " ms of the lock it found held", e));
             }
             this.stats.acquireFailed++;
             this.world.trace("acquire " + pk + " failed: " + e.getClass().getSimpleName());

@@ -144,6 +144,14 @@ final class SimDynamoDb implements DynamoDbClient {
         this.faults = faults;
     }
 
+    /* Reads answered to each thread, so the oracle can tell whether a caller saw the table. */
+    private final ThreadLocal<long[]> readsAnswered = ThreadLocal.withInitial(() -> new long[1]);
+
+    /** How many reads this thread has had answered on this connection. */
+    long readsAnswered() {
+        return this.readsAnswered.get()[0];
+    }
+
     /** Whether the last call this thread made had at least one attempt applied to the table. */
     boolean lastCallApplied() {
         return this.lastCallApplied.get();
@@ -300,6 +308,9 @@ final class SimDynamoDb implements DynamoDbClient {
             }
             if (error != null) {
                 throw error; // not retried by the SDK
+            }
+            if (!write) {
+                this.readsAnswered.get()[0]++;
             }
             return result;
         }
