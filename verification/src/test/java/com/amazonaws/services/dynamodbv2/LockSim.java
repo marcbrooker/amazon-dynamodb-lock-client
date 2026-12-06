@@ -325,15 +325,26 @@ final class LockSim {
         final Map<String, AttributeValue> before = this.table.get(this.table.id(key(pk)));
         final boolean heldByOther = before != null && !before.containsKey("isReleased");
         final long readsBefore = this.connections.get(c).readsAnswered();
+        // P11: a reentrant acquire returns the live handle this client is heartbeating for the key, if any.
+        final LockItem mine = SimInternals.heldLock(client, LockItem.uniqueIdentifier(pk, sortKey()));
+        final LockItem expectedReentrant = options.getReentrant() && mine != null && !mine.isExpired() ? mine : null;
         try {
             this.world.trace("acquire " + pk + " skip=" + options.shouldSkipBlockingWait() + " reentrant=" + options.getReentrant()
                 + " update=" + options.getUpdateExistingLockRecord() + " delete=" + options.getDeleteLockOnRelease());
             final LockItem item = client.acquireLock(options);
             final Held existing = this.byItem.get(item);
+            if (expectedReentrant != null && item != expectedReentrant) {
+                this.world.fail(new AssertionError("P11: a reentrant acquire did not return the held handle "
+                    + this.byItem.get(expectedReentrant)));
+            }
             if (existing != null) {
+                if (!options.getReentrant()) {
+                    this.world.fail(new AssertionError("P11: a non-reentrant acquire returned an existing handle " + existing));
+                }
                 this.world.trace("acquired again (reentrant) " + existing);
                 return item;
             }
+            checkAcquiredItem(c, options, item);
             final Held h = new Held(c, item, keyId(pk), this.world.now());
             this.held.add(h);
             this.byItem.put(item, h);
@@ -368,6 +379,47 @@ final class LockSim {
         }
     }
 
+    private Optional<String> sortKey() {
+        return this.config.sortKey ? Optional.of("s") : Optional.empty();
+    }
+
+    private static Optional<String> text(final Optional<ByteBuffer> b) {
+        return b.map(x -> StandardCharsets.UTF_8.decode(x.duplicate()).toString());
+    }
+
+    private static Optional<String> recordData(final Map<String, AttributeValue> record) {
+        return record == null || !record.containsKey("data") ? Optional.empty()
+            : Optional.of(record.get("data").b().asUtf8String());
+    }
+
+    /** The table's record for a handle's key, if it still carries that handle's record version number. */
+    private Map<String, AttributeValue> recordOf(final LockItem item) {
+        final Map<String, AttributeValue> r = this.table.get(this.table.id(key(item.getPartitionKey())));
+        return r != null && r.containsKey("recordVersionNumber")
+            && item.getRecordVersionNumber().equals(r.get("recordVersionNumber").s()) ? r : null;
+    }
+
+    /** P12: the write that acquired the lock has the requested form, and the handle shows the record's data. */
+    private void checkAcquiredItem(final int c, final AcquireLockOptions options, final LockItem item) {
+        final String op = this.connections.get(c).lastAppliedOp();
+        final String expected = options.getUpdateExistingLockRecord() ? "update" : "put";
+        if (op != null && !op.equals(expected)) {
+            this.world.fail(new AssertionError("P12: acquire with updateExistingLockRecord="
+                + options.getUpdateExistingLockRecord() + " used " + op));
+        }
+        final Map<String, AttributeValue> record = recordOf(item);
+        if (record != null && !recordData(record).equals(text(item.getData()))) {
+            this.world.fail(new AssertionError("P12: acquired handle data " + text(item.getData()) + " but the record has "
+                + recordData(record)));
+        }
+        if (options.getReplaceData() && options.getData().isPresent() && !text(item.getData()).equals(text(options.getData()))) {
+            this.world.fail(new AssertionError("P12: replaceData acquire did not store the new data: " + text(item.getData())));
+        }
+        if (record != null && !record.get("ownerName").s().equals(item.getOwnerName())) {
+            this.world.fail(new AssertionError("P12: acquired record has owner " + record.get("ownerName").s()));
+        }
+    }
+
     private Map<String, AttributeValue> key(final String pk) {
         final Map<String, AttributeValue> k = new java.util.HashMap<>();
         k.put(PK, AttributeValue.builder().s(pk).build());
@@ -389,7 +441,17 @@ final class LockSim {
                 heartbeat(c, client, item);
             } else if (this.world.chance(0.05)) {
                 try {
-                    item.ensure(this.world.between(this.config.heartbeatPeriod, 2 * this.config.lease), TimeUnit.MILLISECONDS);
+                    final long want = this.world.between(this.config.heartbeatPeriod, 2 * this.config.lease);
+                    final long remaining = item.getLeaseDuration() - (this.clocks.get(c).millisecondTime() - item.getLookupTime());
+                    final String rvnBefore = item.getRecordVersionNumber();
+                    item.ensure(want, TimeUnit.MILLISECONDS);
+                    // P13: ensure heartbeats with the requested lease exactly when less than that is left.
+                    if (remaining <= want && item.getLeaseDuration() != want) {
+                        this.world.fail(new AssertionError("P13: ensure(" + want + ") with " + remaining + " ms left did not set the lease"));
+                    }
+                    if (remaining > want && !rvnBefore.equals(item.getRecordVersionNumber())) {
+                        this.world.fail(new AssertionError("P13: ensure(" + want + ") with " + remaining + " ms left sent a heartbeat"));
+                    }
                     this.world.trace("ensure ok " + this.byItem.get(item));
                 } catch (final RuntimeException e) {
                     if (!expectedException(e)) {
@@ -403,11 +465,27 @@ final class LockSim {
 
     private void heartbeat(final int c, final AmazonDynamoDBLockClient client, final LockItem item) {
         try {
-            if (this.world.chance(0.2)) {
+            final double r = this.world.random.nextDouble();
+            final Optional<String> sent;
+            if (r < 0.2) {
+                final String d = "hb" + c + "@" + this.world.now();
+                sent = Optional.of(d);
                 client.sendHeartbeat(SendHeartbeatOptions.builder(item)
-                    .withData(ByteBuffer.wrap(("hb" + c + "@" + this.world.now()).getBytes(StandardCharsets.UTF_8))).build());
+                    .withData(ByteBuffer.wrap(d.getBytes(StandardCharsets.UTF_8))).build());
+            } else if (r < 0.3) {
+                sent = Optional.empty();
+                client.sendHeartbeat(SendHeartbeatOptions.builder(item).withDeleteData(true).build());
             } else {
+                sent = null;
                 client.sendHeartbeat(item);
+            }
+            // P12: a heartbeat with data (or deleteData) leaves that data on the record and on the handle.
+            if (sent != null) {
+                final Map<String, AttributeValue> record = recordOf(item);
+                if (!text(item.getData()).equals(sent) || (record != null && !recordData(record).equals(sent))) {
+                    this.world.fail(new AssertionError("P12: heartbeat data " + sent + " but handle has " + text(item.getData())
+                        + " and record has " + (record == null ? "(changed)" : recordData(record))));
+                }
             }
             this.world.trace("heartbeat ok " + this.byItem.get(item));
         } catch (final RuntimeException e) {
@@ -425,8 +503,9 @@ final class LockSim {
         final boolean bestEffort = this.world.chance(0.3);
         final ReleaseLockOptions.ReleaseLockOptionsBuilder o = ReleaseLockOptions.builder(item).withDeleteLock(delete)
             .withBestEffort(bestEffort);
-        if (!delete && this.world.chance(0.3)) {
-            o.withData(ByteBuffer.wrap(("rel" + c + "@" + this.world.now()).getBytes(StandardCharsets.UTF_8)));
+        final String releaseData = !delete && this.world.chance(0.3) ? "rel" + c + "@" + this.world.now() : null;
+        if (releaseData != null) {
+            o.withData(ByteBuffer.wrap(releaseData.getBytes(StandardCharsets.UTF_8)));
         }
         final String rvn = item.getRecordVersionNumber();
         if (h != null) {
@@ -439,6 +518,17 @@ final class LockSim {
             final SimDynamoDb conn = this.connections.get(c);
             if (ok) {
                 this.stats.released++;
+                // P12: the release used the requested form, and stored its data.
+                final String op = conn.lastAppliedOp();
+                if (!bestEffort && op != null && !op.equals(delete ? "delete" : "update")) {
+                    this.world.fail(new AssertionError("P12: release with deleteLock=" + delete + " used " + op + ": " + h));
+                }
+                if (!bestEffort && releaseData != null) {
+                    final Map<String, AttributeValue> record = recordOf(item);
+                    if (record != null && !Optional.of(releaseData).equals(recordData(record))) {
+                        this.world.fail(new AssertionError("P12: release data " + releaseData + " but record has " + recordData(record)));
+                    }
+                }
                 // P2: a successful release leaves the handle expired and the record free.
                 if (!item.isExpired()) {
                     this.world.fail(new AssertionError("P2: releaseLock returned true but the handle is not expired: " + h));
@@ -525,6 +615,21 @@ final class LockSim {
                 this.world.fail(new AssertionError("P1: lock " + e.getKey() + " has " + e.getValue().size()
                     + " live handles at once: " + e.getValue()));
                 return;
+            }
+        }
+        // P11: hasLock is true only for a lock the client holds through a live handle.
+        for (int c = 0; c < this.clients.size(); c++) {
+            for (int k = 0; k < this.config.keys; k++) {
+                if (this.clients.get(c).hasLock(keyName(k), sortKey())) {
+                    boolean found = false;
+                    for (final Held h : this.held) {
+                        found |= h.client == c && h.key.equals(keyId(keyName(k))) && !h.item.isExpired();
+                    }
+                    if (!found) {
+                        this.world.fail(new AssertionError("P11: client c" + c + " hasLock(" + keyName(k) + ") with no live handle"));
+                        return;
+                    }
+                }
             }
         }
         // P5: with no faults, a lock that the background thread heartbeats stays held until it is released.

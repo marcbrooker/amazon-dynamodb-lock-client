@@ -147,6 +147,20 @@ final class SimDynamoDb implements DynamoDbClient {
     /* Reads answered to each thread, so the oracle can tell whether a caller saw the table. */
     private final ThreadLocal<long[]> readsAnswered = ThreadLocal.withInitial(() -> new long[1]);
 
+    /* Per thread: which write the last call applied ("put", "update", "delete"), and how many reads it started. */
+    private final ThreadLocal<String> lastAppliedOp = new ThreadLocal<>();
+    private final ThreadLocal<long[]> readCalls = ThreadLocal.withInitial(() -> new long[1]);
+
+    /** The kind of write the last call on this thread applied, or null if it applied none. */
+    String lastAppliedOp() {
+        return this.lastCallApplied.get() ? this.lastAppliedOp.get() : null;
+    }
+
+    /** How many read calls (not attempts) this thread has made on this connection. */
+    long readCalls() {
+        return this.readCalls.get()[0];
+    }
+
     /** How many reads this thread has had answered on this connection. */
     long readsAnswered() {
         return this.readsAnswered.get()[0];
@@ -228,6 +242,9 @@ final class SimDynamoDb implements DynamoDbClient {
     private <R> R call(final String op, final String what, final boolean write, final Apply<R> apply) {
         this.calls++;
         this.lastCallApplied.set(false);
+        if (!write) {
+            this.readCalls.get()[0]++;
+        }
         if (this.world == null) {
             // Direct mode (contract tests): no time, no faults; malformed requests throw at once.
             try {
@@ -281,6 +298,7 @@ final class SimDynamoDb implements DynamoDbClient {
                 result = apply.apply();
                 if (write) {
                     this.lastCallApplied.set(true);
+                    this.lastAppliedOp.set(op);
                     this.table.writes++;
                 }
                 this.world.trace(this.name + " " + op + " " + what + " attempt " + attempt + " applied");
