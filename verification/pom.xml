@@ -28,7 +28,7 @@
         <sim.firstSeed>1</sim.firstSeed>
         <!-- Which tests surefire runs; mutant and PIT scripts narrow this. -->
         <sim.groups></sim.groups>
-        <sim.excludedGroups>fray,contract,slow</sim.excludedGroups>
+        <sim.excludedGroups>fray,contract,slow,trace</sim.excludedGroups>
         <!-- Extra JVM arguments; the Fray profile sets its own. -->
         <sim.argLine></sim.argLine>
     </properties>
@@ -124,6 +124,7 @@
                         <param>fray</param>
                         <param>contract</param>
                         <param>slow</param>
+                        <param>trace</param>
                     </excludedGroups>
                     <jvmArgs>
                         <value>-Djdk.virtualThreadScheduler.parallelism=1</value>
