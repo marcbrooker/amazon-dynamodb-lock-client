@@ -35,7 +35,7 @@ the design; the simulation breaks some on purpose to show they are needed.
 |---|---|---|
 | A1 | Conditional writes and consistent reads on one DynamoDB item are linearizable. | DynamoDB guarantee |
 | A2 | Every client's clock (`System.nanoTime`) runs at the same **rate** as real time. Offsets do not matter. | Design; README "How we handle clock skew" covers offset only |
-| A3 | Owner names are unique per client instance. | Default is hostname + random UUID |
+| A3 | *(Not needed.)* Owner names need not be unique: clients sharing one owner name, as with `withOwnerName(hostname)`, are safe because every write also checks the RVN. The simulation gives all clients one owner name in about 30 % of runs. | Checked |
 | A4 | Record version numbers are unique. | Random UUIDs |
 | A5 | Only this library writes the lock table, all clients agree on the key schema, and nobody edits lock items by hand. | Implied |
 | A6 | Between a caller's `isExpired()` check and its use of the protected resource, no more than the remaining lease passes (no long GC pause or swap). | Inherent: there is no fencing token |
@@ -96,11 +96,15 @@ until `releaseLock` (or `close`) is called on it.
 *Source:* README "as long as your JVM is running, your locks will not expire
 until you call releaseLock() or lockItem.close()". *Checked:* sim (calm mode).
 
-**P6. Stale locks are taken over.** If a holder stops heartbeating (crash or
-cut-off), a waiter whose wait budget covers it acquires the lock about one lease
-(plus a refresh period and call latency) after it first saw the current RVN.
+**P6. Stale locks are taken over, and waiters wait a lease.** If a holder stops
+heartbeating (crash or cut-off), a waiter whose wait budget covers it acquires
+the lock about one lease (plus a refresh period and call latency) after it first
+saw the current RVN. A waiter without `shouldSkipBlockingWait` that found the lock
+held does not give up before a lease has passed: "acquireLock/tryAcquireLock
+will always poll DynamoDB for at least the leaseDuration period before giving up".
 *Source:* README, `acquireLock` Javadoc. *Checked:* sim (lossy mode counts
-takeovers; a run with none fails).
+takeovers; a run with none fails; a waiter that read a held, unchanged lock and
+gave up early fails).
 
 **P7. Free locks are acquired at once.** An absent or released lock is acquired
 on the first attempt, without waiting a lease, unless another client wins the
@@ -121,6 +125,24 @@ heartbeat, and is not stopped by operations on other handles.
 *Source:* `AcquireLockOptions.withSessionMonitor` Javadoc. *Checked:* scenario
 (stale-handle case), Fray (release race).
 
+**P11. hasLock and reentrancy.** `hasLock(key)` is true only while the client
+holds the lock through a live handle. An acquire with `withReentrant(true)`
+returns the live handle the client already holds for that key, and a
+non-reentrant acquire never returns an existing handle.
+*Source:* `hasLock` and `withReentrant` Javadoc. *Checked:* sim.
+
+**P12. Writes do what the options say.** An acquire uses `UpdateItem` exactly
+when `updateExistingLockRecord` is set (else `PutItem`); a release deletes
+exactly when `deleteLock` is set (else sets `isReleased`). After an acquire, the
+handle's `getData()` equals the record's data (and the new data with
+`replaceData`); after a heartbeat with data or `deleteData`, and after a release
+with data, the record and the handle hold that data.
+*Source:* option Javadoc. *Checked:* sim.
+
+**P13. ensure.** `LockItem.ensure(t)` sends a heartbeat with lease `t` exactly
+when less than `t` of the current lease is left, and otherwise does nothing.
+*Source:* `ensure` Javadoc. *Checked:* sim.
+
 **P10. Thread safety.** Any mix of calls from many threads on one client leaves
 it in a state where P1 to P9 still hold, and no call throws an exception other
 than the documented ones (`LockNotGrantedException`,
@@ -129,10 +151,12 @@ than the documented ones (`LockNotGrantedException`,
 
 ## Not covered
 
-- Data consistency of the lock's `data` attribute across owners
-  (`acquireReleasedLocksConsistently`). The simulation exercises the option but
-  has no oracle for the data yet.
+- Which data an acquirer sees when releases race acquires
+  (`acquireReleasedLocksConsistently=false`). P12 checks that the handle and the
+  record agree, not which owner's data should win.
 - `getAllLocksFromDynamoDB`, `getLocksByPartitionKey`, table creation.
-- Real DynamoDB behavior beyond what the fake models. A contract test against
-  DynamoDB Local is the planned check.
+- Real DynamoDB behavior beyond what the fake models. `FakeContractTest` checks
+  the fake against DynamoDB Local for every request the client sends in a
+  random single-threaded run (with and without a sort key, including condition
+  failures), but DynamoDB Local is itself a model of DynamoDB.
 - Behavior under `holdLockOnServiceUnavailable = true` (A7).

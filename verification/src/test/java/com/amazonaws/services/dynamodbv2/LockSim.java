@@ -245,7 +245,8 @@ final class LockSim {
     }
 
     private static boolean expectedException(final Throwable t) {
-        return t instanceof LockNotGrantedException || t instanceof LockCurrentlyUnavailableException || t instanceof SdkException;
+        return t instanceof LockNotGrantedException || t instanceof LockCurrentlyUnavailableException || t instanceof SdkException
+            || t instanceof IllegalArgumentException; // only from the deliberately bad session monitor; checked there
     }
 
     /** One actor: a loop of acquire, hold, release, with random options. */
@@ -306,13 +307,22 @@ final class LockSim {
             .withUpdateExistingLockRecord(this.world.chance(0.3))
             .withAcquireReleasedLocksConsistently(this.world.chance(0.5))
             .withAcquireOnlyIfLockAlreadyExists(this.world.chance(0.05));
+        final String extra = this.world.chance(0.25) ? "x" + c + "@" + this.world.now() : null;
+        if (extra != null) {
+            o.withAdditionalAttributes(java.util.Collections.singletonMap("extra", AttributeValue.builder().s(extra).build()));
+        }
+        final boolean badMonitor = this.config.sessionMonitors && this.world.chance(0.02);
+        if (badMonitor) {
+            // P14: a safe time not above the heartbeat period is rejected up front.
+            o.withSessionMonitor(this.config.heartbeatPeriod, Optional.of(() -> { }));
+        }
         if (this.config.sortKey) {
             o.withSortKey("s");
         }
         if (this.world.chance(0.5)) {
             o.withData(ByteBuffer.wrap(("d" + c + "@" + this.world.now()).getBytes(StandardCharsets.UTF_8)));
         }
-        if (this.config.sessionMonitors && this.world.chance(0.5)) {
+        if (!badMonitor && this.config.sessionMonitors && this.world.chance(0.5)) {
             final long safe = this.world.between(this.config.heartbeatPeriod + 1, this.config.lease - 1);
             o.withSessionMonitor(safe, Optional.of(() -> {
                 synchronized (this.stats) {
@@ -344,7 +354,16 @@ final class LockSim {
                 this.world.trace("acquired again (reentrant) " + existing);
                 return item;
             }
+            if (badMonitor) {
+                this.world.fail(new AssertionError("P14: acquire accepted a session monitor safe time equal to the heartbeat period"));
+            }
             checkAcquiredItem(c, options, item);
+            final Map<String, AttributeValue> rec = recordOf(item);
+            if (extra != null && (!item.getAdditionalAttributes().containsKey("extra")
+                || (rec != null && (!rec.containsKey("extra") || !extra.equals(rec.get("extra").s()))))) {
+                this.world.fail(new AssertionError("P12: additional attribute not stored: handle "
+                    + item.getAdditionalAttributes() + ", record " + rec));
+            }
             final Held h = new Held(c, item, keyId(pk), this.world.now());
             this.held.add(h);
             this.byItem.put(item, h);
@@ -372,6 +391,17 @@ final class LockSim {
                 && waited < Long.parseLong(before.get("leaseDuration").s())) {
                 this.world.fail(new AssertionError("P6: acquireLock gave up after " + waited + " ms, less than the lease "
                     + before.get("leaseDuration").s() + " ms of the lock it found held", e));
+            }
+            if (badMonitor) {
+                if (!(e instanceof IllegalArgumentException)) {
+                    this.world.fail(new AssertionError("P14: a bad session monitor gave " + e + ", not IllegalArgumentException"));
+                }
+                return null;
+            }
+            // P14: with shouldSkipBlockingWait, losing the race to another owner is LockCurrentlyUnavailableException.
+            if (options.shouldSkipBlockingWait() && e instanceof LockNotGrantedException
+                && e.getCause() instanceof software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException) {
+                this.world.fail(new AssertionError("P14: skip-blocking acquire lost a race but threw LockNotGrantedException", e));
             }
             this.stats.acquireFailed++;
             this.world.trace("acquire " + pk + " failed: " + e.getClass().getSimpleName());
@@ -555,6 +585,15 @@ final class LockSim {
             }
             this.stats.releaseThrew++;
             this.world.trace("release " + h + " threw " + e.getClass().getSimpleName());
+        }
+        if (this.world.chance(0.2)) {
+            // P4: once release was called, the handle cannot be kept alive with ensure.
+            try {
+                item.ensure(1, TimeUnit.MILLISECONDS);
+                this.world.fail(new AssertionError("P4: ensure succeeded on a handle after releaseLock: " + h));
+            } catch (final LockNotGrantedException expected) {
+                // expected
+            }
         }
         check();
     }
