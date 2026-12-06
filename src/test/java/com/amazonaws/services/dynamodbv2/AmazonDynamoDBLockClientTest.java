@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -289,11 +290,16 @@ public class AmazonDynamoDBLockClientTest {
         Map<String, AttributeValue> differentRvn2 = new HashMap<>(item);
         differentRvn2.put("recordVersionNumber",
             AttributeValue.builder().s("uuid2").build());
-        when(dynamodb.getItem(Mockito.<GetItemRequest>any()))
-            .thenReturn(GetItemResponse.builder().item(item).build())
-            .thenReturn(GetItemResponse.builder().item(item).build())
-            .thenReturn(GetItemResponse.builder().item(differentRvn1).build())
-            .thenReturn(GetItemResponse.builder().item(differentRvn2).build());
+        // After the first acquire, keep alternating the rvn so the lock always looks heartbeated. A fixed final rvn
+        // let the second acquire steal the lock whenever its first sleep overshot by at most 1 ms.
+        final AtomicInteger reads = new AtomicInteger();
+        when(dynamodb.getItem(Mockito.<GetItemRequest>any())).thenAnswer(invocation -> {
+            final int n = reads.getAndIncrement();
+            if (n < 2) {
+                return GetItemResponse.builder().item(item).build();
+            }
+            return GetItemResponse.builder().item(n % 2 == 0 ? differentRvn1 : differentRvn2).build();
+        });
         String partitionKey = "asdf";
         LockItem lockItem1 = client.acquireLock(AcquireLockOptions.builder(partitionKey).build());
         assertNotNull(lockItem1);
