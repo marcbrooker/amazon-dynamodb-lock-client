@@ -692,8 +692,8 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                 item.remove(sortKeyName.get());
             }
             expressionAttributeNames.put(IS_RELEASED_PATH_EXPRESSION_VARIABLE, IS_RELEASED);
-            final String updateExpression = getUpdateExpressionAndUpdateNameValueMaps(item, expressionAttributeNames, expressionAttributeValues)
-                    + REMOVE_IS_RELEASED_UPDATE_EXPRESSION;
+            final String updateExpression = removeDataIfNone(getUpdateExpressionAndUpdateNameValueMaps(item, expressionAttributeNames,
+                expressionAttributeValues) + REMOVE_IS_RELEASED_UPDATE_EXPRESSION, true, newLockData, expressionAttributeNames);
 
             final UpdateItemRequest updateItemRequest = UpdateItemRequest.builder().tableName(tableName).key(getItemKeys(existingLock.get()))
                     .updateExpression(updateExpression).expressionAttributeNames(expressionAttributeNames)
@@ -749,8 +749,8 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
             if (sortKeyName.isPresent()) {
                 item.remove(sortKeyName.get());
             }
-            final String updateExpression = getUpdateExpressionAndUpdateNameValueMaps(item, expressionAttributeNames, expressionAttributeValues)
-                    + REMOVE_IS_RELEASED_UPDATE_EXPRESSION;
+            final String updateExpression = removeDataIfNone(getUpdateExpressionAndUpdateNameValueMaps(item, expressionAttributeNames,
+                expressionAttributeValues) + REMOVE_IS_RELEASED_UPDATE_EXPRESSION, true, newLockData, expressionAttributeNames);
 
             final UpdateItemRequest updateItemRequest = UpdateItemRequest.builder().tableName(tableName).key(getItemKeys(existingLock.get()))
                     .updateExpression(updateExpression).expressionAttributeNames(expressionAttributeNames)
@@ -825,7 +825,8 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                 item.remove(sortKeyName.get());
             }
             final Map<String, AttributeValue> expressionAttributeValues = new HashMap<>();
-            final String updateExpression = getUpdateExpressionAndUpdateNameValueMaps(item, expressionAttributeNames, expressionAttributeValues);
+            final String updateExpression = removeDataIfNone(getUpdateExpressionAndUpdateNameValueMaps(item, expressionAttributeNames,
+                expressionAttributeValues), false, newLockData, expressionAttributeNames);
             final UpdateItemRequest updateItemRequest = UpdateItemRequest.builder().tableName(tableName).key(getKeys(key, sortKey))
                     .updateExpression(updateExpression).expressionAttributeNames(expressionAttributeNames)
                     .expressionAttributeValues(expressionAttributeValues).conditionExpression(conditionalExpression).build();
@@ -862,6 +863,20 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
         this.notMyLocks.remove(lockItem.getUniqueIdentifier());
         this.tryAddSessionMonitor(lockItem.getUniqueIdentifier(), lockItem);
         return lockItem;
+    }
+
+    /*
+     * With updateExistingLockRecord, an acquire updates the record in place, so attributes it does not set survive.
+     * When the new lock has no data, remove the old data, as the PutItem form does: otherwise the record keeps the
+     * previous owner's data while the returned LockItem says there is none, and the next acquirer reads it.
+     */
+    private static String removeDataIfNone(final String updateExpression, final boolean hasRemoveClause,
+        final Optional<ByteBuffer> newLockData, final Map<String, String> expressionAttributeNames) {
+        if (newLockData.isPresent()) {
+            return updateExpression;
+        }
+        expressionAttributeNames.put(DATA_PATH_EXPRESSION_VARIABLE, DATA);
+        return updateExpression + (hasRemoveClause ? ", " : " REMOVE ") + DATA_PATH_EXPRESSION_VARIABLE;
     }
 
     /**

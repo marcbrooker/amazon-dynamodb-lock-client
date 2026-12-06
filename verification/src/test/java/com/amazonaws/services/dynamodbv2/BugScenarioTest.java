@@ -77,6 +77,26 @@ class BugScenarioTest {
         });
     }
 
+    /**
+     * bugs/update-acquire-keeps-old-data.md: acquiring with updateExistingLockRecord and no data (replaceData is on by
+     * default) must clear the previous owner's data, as the PutItem form does.
+     */
+    @Test
+    void anUpdateAcquireWithoutDataClearsTheOldData() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1);
+            final AmazonDynamoDBLockClient c1 = h.client(1);
+            final LockItem first = acquire(c0, SimHarness.options("k").withDeleteLockOnRelease(false)
+                .withData(java.nio.ByteBuffer.wrap("old".getBytes(java.nio.charset.StandardCharsets.UTF_8))).build());
+            assertTrue(c0.releaseLock(ReleaseLockOptions.builder(first).withDeleteLock(false).build()));
+            final LockItem second = acquire(c1, SimHarness.options("k").withUpdateExistingLockRecord(true).build());
+            assertFalse(second.getData().isPresent(), "replaceData with no data gives a handle without data");
+            assertFalse(h.table.get(h.table.id(java.util.Collections.singletonMap(LockSim.PK,
+                software.amazon.awssdk.services.dynamodb.model.AttributeValue.builder().s("k").build()))).containsKey("data"),
+                "the record still carries the previous owner's data, which the next acquirer will read");
+        });
+    }
+
     /** bugs/stale-handle-drops-newer-lock.md: the same through sendHeartbeat on the old handle. */
     @Test
     void heartbeatingAStaleHandleKeepsTheNewerLock() {
