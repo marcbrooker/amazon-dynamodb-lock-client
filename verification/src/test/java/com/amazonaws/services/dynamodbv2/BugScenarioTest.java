@@ -8,6 +8,8 @@ import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
+
 import com.amazonaws.services.dynamodbv2.model.LockNotGrantedException;
 
 /**
@@ -86,6 +88,43 @@ class BugScenarioTest {
                 }
             }
             assertTrue(fired[0], "the newer lock's session monitor was killed by an operation on the stale handle");
+        });
+    }
+
+    /**
+     * bugs/failed-release-leaves-handle-live.md: the release was applied but the call failed. The handle must not stay
+     * live, because another client can take the lock at once.
+     */
+    @Test
+    void aReleaseThatFailsAfterItWasAppliedExpiresTheHandle() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1);
+            final AmazonDynamoDBLockClient c1 = h.client(1);
+            final LockItem held = acquire(c0, SimHarness.options("k").withDeleteLockOnRelease(false).build());
+            h.connection(0).script(SimDynamoDb.Fault.E500_AFTER);
+            assertThrows(AwsServiceException.class,
+                () -> c0.releaseLock(ReleaseLockOptions.builder(held).withDeleteLock(false).build()));
+            final Optional<LockItem> other = tryAcquire(c1, SimHarness.options("k").build());
+            assertTrue(other.isPresent(), "the release took effect, so the lock is free");
+            assertTrue(held.isExpired(), "two live handles: the failed release left the old one live");
+        });
+    }
+
+    /**
+     * bugs/failed-release-leaves-handle-live.md: a delete whose response was lost is retried by the SDK; the retry
+     * fails its condition because the item is gone, and releaseLock returns false although it released the lock.
+     */
+    @Test
+    void aRetriedDeleteThatAlreadyReleasedExpiresTheHandle() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(2);
+            final AmazonDynamoDBLockClient c1 = h.client(1);
+            final LockItem held = acquire(c0, SimHarness.options("k").build());
+            h.connection(0).script(SimDynamoDb.Fault.DROP_RESPONSE, SimDynamoDb.Fault.NONE);
+            c0.releaseLock(ReleaseLockOptions.builder(held).withDeleteLock(true).build());
+            final Optional<LockItem> other = tryAcquire(c1, SimHarness.options("k").build());
+            assertTrue(other.isPresent(), "the first attempt deleted the lock, so it is free");
+            assertTrue(held.isExpired(), "two live handles: the retried delete left the old one live");
         });
     }
 }

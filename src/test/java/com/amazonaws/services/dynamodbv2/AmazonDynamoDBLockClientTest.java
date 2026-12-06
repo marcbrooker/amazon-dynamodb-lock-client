@@ -961,6 +961,39 @@ public class AmazonDynamoDBLockClientTest {
         assertTrue("the newer lock is no longer held", client.hasLock("k", Optional.empty()));
     }
 
+    /*
+     * bugs/failed-release-leaves-handle-live.md: a release whose write may have taken effect must leave the item
+     * expired, or the caller and the next owner both hold the lock.
+     */
+    @Test
+    public void releaseLock_whenWriteFails_itemIsExpired() throws InterruptedException {
+        AmazonDynamoDBLockClient client = getLockClient();
+        when(dynamodb.getItem(ArgumentMatchers.<GetItemRequest>any())).thenReturn(GetItemResponse.builder().build());
+        when(dynamodb.updateItem(ArgumentMatchers.<UpdateItemRequest>any()))
+            .thenThrow(SdkClientException.builder().message("timed out, maybe applied").build());
+        LockItem item = client.acquireLock(AcquireLockOptions.builder("k").withDeleteLockOnRelease(false).build());
+        assertFalse(item.isExpired());
+        try {
+            client.releaseLock(ReleaseLockOptions.builder(item).withDeleteLock(false).build());
+            fail("expected the SdkClientException");
+        } catch (SdkClientException expected) {
+            // expected
+        }
+        assertTrue("the item still looks held after a release that may have succeeded", item.isExpired());
+    }
+
+    /* bugs/failed-release-leaves-handle-live.md: the same when the retried delete reports someone else had it. */
+    @Test
+    public void releaseLock_whenConditionFails_itemIsExpired() throws InterruptedException {
+        AmazonDynamoDBLockClient client = getLockClient();
+        when(dynamodb.getItem(ArgumentMatchers.<GetItemRequest>any())).thenReturn(GetItemResponse.builder().build());
+        when(dynamodb.deleteItem(ArgumentMatchers.<DeleteItemRequest>any()))
+            .thenThrow(ConditionalCheckFailedException.builder().message("gone").build());
+        LockItem item = client.acquireLock(AcquireLockOptions.builder("k").build());
+        assertFalse(client.releaseLock(item));
+        assertTrue("the item still looks held after a release that may have succeeded", item.isExpired());
+    }
+
     private AmazonDynamoDBLockClient getLockClient() {
         return spy(new AmazonDynamoDBLockClient(
             getLockClientBuilder(null)

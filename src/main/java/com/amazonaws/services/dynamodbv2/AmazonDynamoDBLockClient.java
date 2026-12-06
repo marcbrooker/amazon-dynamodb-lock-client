@@ -908,6 +908,9 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
     /**
      * Releases the given lock if the current user still has it, returning true if the lock was successfully released, and false
      * if someone else already stole the lock. Deletes the lock item if it is released and deleteLockItemOnClose is set.
+     * <p>
+     * Once this method is called, {@code lockItem.isExpired()} returns true and the item can no longer be
+     * heartbeated, even if this method throws: the release may have taken effect in DynamoDB.
      *
      * @param lockItem The lock item to release
      * @return true if the lock is released, false otherwise
@@ -935,6 +938,10 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                 // heartbeat alone will do that regardless of whether the Dynamo
                 // write succeeds or fails.
                 this.removeLock(lockItem);
+                // For the same reason the item no longer counts as held, whatever happens below: the write may take
+                // effect even if this call fails or reports that someone else had the lock, and then another client
+                // can acquire the lock at once.
+                lockItem.relinquish();
 
                 //set up expression stuff for DeleteItem or UpdateItem
                 //basically any changes require:
@@ -1237,7 +1244,8 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
         }
 
         final LockItem lockItem = options.getLockItem();
-        if (lockItem.isExpired() || !lockItem.getOwnerName().equals(this.ownerName) || lockItem.isReleased()) {
+        if (lockItem.isExpired() || !lockItem.getOwnerName().equals(this.ownerName) || lockItem.isReleased()
+            || lockItem.isRelinquished()) {
             this.removeLock(lockItem);
             // The lock is abandoned: also stop its session monitor so it cannot fire later for an acquisition
             // that this client no longer tracks. By this point the lease has lapsed, so a configured danger-zone
@@ -1247,7 +1255,8 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
         }
 
         synchronized (lockItem) {
-            if (lockItem.isExpired() || !lockItem.getOwnerName().equals(this.ownerName) || lockItem.isReleased()) {
+            if (lockItem.isExpired() || !lockItem.getOwnerName().equals(this.ownerName) || lockItem.isReleased()
+                || lockItem.isRelinquished()) {
                 this.removeLock(lockItem);
                 this.removeKillSessionMonitor(lockItem);
                 throw new LockNotGrantedException("Cannot send heartbeat because lock is not granted");
