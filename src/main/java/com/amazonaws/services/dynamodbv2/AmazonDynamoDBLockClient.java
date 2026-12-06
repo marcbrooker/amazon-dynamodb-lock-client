@@ -934,7 +934,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                 // caller's intention is to release the lock. Stopping the
                 // heartbeat alone will do that regardless of whether the Dynamo
                 // write succeeds or fails.
-                this.locks.remove(lockItem.getUniqueIdentifier());
+                this.removeLock(lockItem);
 
                 //set up expression stuff for DeleteItem or UpdateItem
                 //basically any changes require:
@@ -1005,7 +1005,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
             // may be existing clients that depend on the monitor firing if they
             // get exceptions from this method.
             lockItem.markReleased();
-            this.removeKillSessionMonitor(lockItem.getUniqueIdentifier());
+            this.removeKillSessionMonitor(lockItem);
         }
         return true;
     }
@@ -1238,18 +1238,18 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
 
         final LockItem lockItem = options.getLockItem();
         if (lockItem.isExpired() || !lockItem.getOwnerName().equals(this.ownerName) || lockItem.isReleased()) {
-            this.locks.remove(lockItem.getUniqueIdentifier());
+            this.removeLock(lockItem);
             // The lock is abandoned: also stop its session monitor so it cannot fire later for an acquisition
             // that this client no longer tracks. By this point the lease has lapsed, so a configured danger-zone
             // callback (safe time < lease duration) has already had its chance to fire.
-            this.removeKillSessionMonitor(lockItem.getUniqueIdentifier());
+            this.removeKillSessionMonitor(lockItem);
             throw new LockNotGrantedException("Cannot send heartbeat because lock is not granted");
         }
 
         synchronized (lockItem) {
             if (lockItem.isExpired() || !lockItem.getOwnerName().equals(this.ownerName) || lockItem.isReleased()) {
-                this.locks.remove(lockItem.getUniqueIdentifier());
-                this.removeKillSessionMonitor(lockItem.getUniqueIdentifier());
+                this.removeLock(lockItem);
+                this.removeKillSessionMonitor(lockItem);
                 throw new LockNotGrantedException("Cannot send heartbeat because lock is not granted");
             }
 
@@ -1309,10 +1309,10 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                 }
             } catch (final ConditionalCheckFailedException conditionalCheckFailedException) {
                 logger.debug("Someone else acquired the lock, so we will stop heartbeating it", conditionalCheckFailedException);
-                this.locks.remove(lockItem.getUniqueIdentifier());
+                this.removeLock(lockItem);
                 // The lock was stolen, which can only happen after the lease lapsed, so the danger-zone callback has
                 // already had its chance to fire. Stop the monitor so it cannot fire later for this dead acquisition.
-                this.removeKillSessionMonitor(lockItem.getUniqueIdentifier());
+                this.removeKillSessionMonitor(lockItem);
                 throw new LockNotGrantedException("Someone else acquired the lock, so we will stop heartbeating it", conditionalCheckFailedException);
             } catch (AwsServiceException awsServiceException) {
                 if (holdLockOnServiceUnavailable && isServiceUnavailable(awsServiceException)) {
@@ -1446,13 +1446,39 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
         if (lock.hasSessionMonitor() && lock.hasCallback()) {
             final Thread monitorThread = lockSessionMonitorChecker(lockName, lock);
             monitorThread.setDaemon(true);
+            lock.setSessionMonitorThread(monitorThread);
             monitorThread.start();
             this.sessionMonitors.put(lockName, monitorThread);
         }
     }
 
+    /*
+     * Stops heartbeating this acquisition only. LockItem.equals compares key and owner, not the acquisition, so a
+     * newer LockItem for the same key would match it; compare by identity instead.
+     */
+    private void removeLock(final LockItem lockItem) {
+        this.locks.computeIfPresent(lockItem.getUniqueIdentifier(), (id, current) -> current == lockItem ? null : current);
+    }
+
+    /*
+     * Stops whatever session monitor is registered under this name. Used when a new acquisition replaces it.
+     */
     private void removeKillSessionMonitor(final String monitorName) {
-        final Thread monitor = this.sessionMonitors.remove(monitorName);
+        killSessionMonitor(this.sessionMonitors.remove(monitorName));
+    }
+
+    /*
+     * Stops the session monitor of this acquisition only. The same key may since have been acquired again, through a
+     * different LockItem, and that acquisition's monitor must keep running.
+     */
+    private void removeKillSessionMonitor(final LockItem lockItem) {
+        final Thread monitor = lockItem.getSessionMonitorThread();
+        if (monitor != null && this.sessionMonitors.remove(lockItem.getUniqueIdentifier(), monitor)) {
+            killSessionMonitor(monitor);
+        }
+    }
+
+    private static void killSessionMonitor(final Thread monitor) {
         if (monitor != null) {
             monitor.interrupt();
             try {

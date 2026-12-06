@@ -76,6 +76,7 @@ import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
 import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.DeleteItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.DescribeTableRequest;
 import software.amazon.awssdk.services.dynamodb.model.DescribeTableResponse;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
@@ -921,6 +922,43 @@ public class AmazonDynamoDBLockClientTest {
             createdThreads.add(thread);
             return thread;
         };
+    }
+
+    /*
+     * bugs/stale-handle-drops-newer-lock.md: releasing an old LockItem for a key must not drop a newer acquisition of
+     * the same key, which LockItem.equals considers equal.
+     */
+    @Test
+    public void releaseLock_onStaleItem_keepsNewerLockForSameKey() throws InterruptedException {
+        AmazonDynamoDBLockClient client = getLockClient();
+        when(dynamodb.getItem(ArgumentMatchers.<GetItemRequest>any())).thenReturn(GetItemResponse.builder().build());
+        when(dynamodb.deleteItem(ArgumentMatchers.<DeleteItemRequest>any()))
+            .thenReturn(DeleteItemResponse.builder().build())
+            .thenThrow(ConditionalCheckFailedException.builder().message("stale").build());
+        LockItem first = client.acquireLock(AcquireLockOptions.builder("k").build());
+        assertTrue(client.releaseLock(first));
+        LockItem second = client.acquireLock(AcquireLockOptions.builder("k").build());
+        assertTrue(client.hasLock("k", Optional.empty()));
+        assertFalse(client.releaseLock(first));
+        assertTrue("the newer lock is no longer held", client.hasLock("k", Optional.empty()));
+        assertTrue(client.getLock("k", Optional.empty()).get() == second);
+    }
+
+    /* bugs/stale-handle-drops-newer-lock.md: the same through sendHeartbeat on the old item. */
+    @Test
+    public void sendHeartbeat_onStaleItem_keepsNewerLockForSameKey() throws InterruptedException {
+        AmazonDynamoDBLockClient client = getLockClient();
+        when(dynamodb.getItem(ArgumentMatchers.<GetItemRequest>any())).thenReturn(GetItemResponse.builder().build());
+        LockItem first = client.acquireLock(AcquireLockOptions.builder("k").build());
+        assertTrue(client.releaseLock(first));
+        client.acquireLock(AcquireLockOptions.builder("k").build());
+        try {
+            client.sendHeartbeat(first);
+            fail("a released item cannot be heartbeated");
+        } catch (LockNotGrantedException expected) {
+            // expected
+        }
+        assertTrue("the newer lock is no longer held", client.hasLock("k", Optional.empty()));
     }
 
     private AmazonDynamoDBLockClient getLockClient() {

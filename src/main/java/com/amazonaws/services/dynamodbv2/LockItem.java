@@ -50,6 +50,8 @@ public class LockItem implements Closeable {
     private final Map<String, AttributeValue> additionalAttributes;
 
     private final Optional<SessionMonitor> sessionMonitor;
+    /* The thread running this acquisition's session monitor, if any. Set by the lock client. */
+    private volatile Thread sessionMonitorThread;
 
     /**
      * Creates a lock item representing a given key. This constructor should
@@ -300,6 +302,14 @@ public class LockItem implements Closeable {
         if (this.leaseDuration.get() - (this.now() - this.lookupTime.get()) <= leaseDurationToEnsureInMilliseconds) {
             this.client.sendHeartbeat(SendHeartbeatOptions.builder(this).withLeaseDurationToEnsure(leaseDurationToEnsure).withTimeUnit(timeUnit).build());
         }
+    }
+
+    void setSessionMonitorThread(final Thread thread) {
+        this.sessionMonitorThread = thread;
+    }
+
+    Thread getSessionMonitorThread() {
+        return this.sessionMonitorThread;
     }
 
     /*
