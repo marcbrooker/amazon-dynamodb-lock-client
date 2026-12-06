@@ -20,6 +20,7 @@ Each file has:
 | [failed-release-leaves-handle-live.md](failed-release-leaves-handle-live.md) | P1 | High | Fixed here |
 | [retried-write-reports-lost-lock.md](retried-write-reports-lost-lock.md) | P5, P7 | Medium | Fixed here |
 | [session-monitor-dies-on-release-race.md](session-monitor-dies-on-release-race.md) | P9, P10 | Low | Fixed here |
+| [readme-clock-skew-claim.md](readme-clock-skew-claim.md) | P1 (A2) | Medium (docs) | Open |
 | [release-returns-false-after-retried-delete.md](release-returns-false-after-retried-delete.md) | P3 | Low | Open |
 
 Severity: **High** means two holders at once (mutual exclusion broken).
