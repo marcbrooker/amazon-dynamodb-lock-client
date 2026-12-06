@@ -132,6 +132,11 @@ final class SimDynamoDb implements DynamoDbClient {
     private final ThreadLocal<Boolean> lastCallApplied = ThreadLocal.withInitial(() -> false);
     long calls;
 
+    /** A connection with no world: every call is applied at once, with no faults. For contract tests. */
+    SimDynamoDb(final Table table) {
+        this(null, table, "direct", Faults.calm());
+    }
+
     SimDynamoDb(final SimWorld world, final Table table, final String name, final Faults faults) {
         this.world = world;
         this.table = table;
@@ -215,6 +220,16 @@ final class SimDynamoDb implements DynamoDbClient {
     private <R> R call(final String op, final String what, final boolean write, final Apply<R> apply) {
         this.calls++;
         this.lastCallApplied.set(false);
+        if (this.world == null) {
+            // Direct mode (contract tests): no time, no faults; malformed requests throw at once.
+            try {
+                final R r = apply.apply();
+                this.lastCallApplied.set(write);
+                return r;
+            } catch (final SimExpressions.Invalid e) {
+                throw serviceError(400, "ValidationException: " + e.getMessage());
+            }
+        }
         RuntimeException last = null;
         for (int attempt = 1; attempt <= Math.max(1, this.faults.maxAttempts); attempt++) {
             if (attempt > 1) {
