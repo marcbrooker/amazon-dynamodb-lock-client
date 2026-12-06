@@ -97,6 +97,27 @@ class BugScenarioTest {
         });
     }
 
+    /**
+     * bugs/shorter-heartbeat-lease-overlap.md (found by TLC): the holder extends its lease, then a normal heartbeat
+     * stores the shorter default lease but its answer is lost. A waiter that read the new record waits only the short
+     * lease; the holder still trusts the long one.
+     */
+    @Test
+    void aHeartbeatThatShortensTheLeaseShortensTheHandleFirst() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1, false);
+            final AmazonDynamoDBLockClient c1 = h.client(1, false);
+            final LockItem held = acquire(c0, SimHarness.options("k").build());
+            c0.sendHeartbeat(SendHeartbeatOptions.builder(held).withLeaseDurationToEnsure(3 * SimHarness.LEASE)
+                .withTimeUnit(java.util.concurrent.TimeUnit.MILLISECONDS).build());
+            h.connection(0).script(SimDynamoDb.Fault.DROP_RESPONSE);
+            assertThrows(software.amazon.awssdk.core.exception.SdkClientException.class, () -> c0.sendHeartbeat(held));
+            final LockItem taken = acquire(c1, SimHarness.options("k").withAdditionalTimeToWaitForLock(3 * SimHarness.LEASE).build());
+            assertFalse(taken.isExpired());
+            assertTrue(held.isExpired(), "P1: two live handles; the holder still trusts the longer lease");
+        });
+    }
+
     /** bugs/stale-handle-drops-newer-lock.md: the same through sendHeartbeat on the old handle. */
     @Test
     void heartbeatingAStaleHandleKeepsTheNewerLock() {

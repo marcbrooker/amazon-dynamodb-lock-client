@@ -1336,6 +1336,10 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
 
             try {
                 final long lastUpdateOfLock = this.clock.millisecondTime();
+                // This write may take effect even if its answer never arrives. If it stores a shorter lease than the
+                // one this item is counting on, other clients will wait only that shorter lease from when they see
+                // it, so the item must stop trusting the longer one now, before sending.
+                lockItem.shortenExpiryTo(lastUpdateOfLock + leaseDurationToEnsureInMilliseconds);
                 try {
                     this.dynamoDB.updateItem(updateItemRequest);
                 } catch (final ConditionalCheckFailedException conditionalCheckFailedException) {

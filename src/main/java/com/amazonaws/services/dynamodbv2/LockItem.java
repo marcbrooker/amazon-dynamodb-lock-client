@@ -265,6 +265,16 @@ public class LockItem implements Closeable {
         this.isReleased = true;
     }
 
+    /*
+     * Makes this item expire no later than the given time (on the owning client's clock). Never extends it.
+     */
+    void shortenExpiryTo(final long latestExpiry) {
+        final long lookup = this.lookupTime.get();
+        if (latestExpiry < lookup + this.leaseDuration.get()) {
+            this.leaseDuration.set(latestExpiry - lookup);
+        }
+    }
+
     void relinquish() {
         this.relinquished = true;
     }

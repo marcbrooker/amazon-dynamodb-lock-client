@@ -16,6 +16,7 @@ Each file has:
 
 | File | Property broken | Severity | Status |
 |---|---|---|---|
+| [shorter-heartbeat-lease-overlap.md](shorter-heartbeat-lease-overlap.md) | P1 | High | Fixed here |
 | [stale-handle-drops-newer-lock.md](stale-handle-drops-newer-lock.md) | P5, P8 | Medium | Fixed here |
 | [failed-release-leaves-handle-live.md](failed-release-leaves-handle-live.md) | P1 | High | Fixed here |
 | [retried-write-reports-lost-lock.md](retried-write-reports-lost-lock.md) | P5, P7 | Medium | Fixed here |
