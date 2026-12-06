@@ -73,7 +73,7 @@ handles and use them later; and crash. Modes:
 - **calm**: no faults, short calls, equal clock rates. Every property, including
   P5 ("a heartbeated lock is kept").
 - **lossy**: all faults and crashes.
-- **drift**: clock rates differ by 2 to 10 %. Must break P1
+- **drift**: clock rates differ by 5 to 20 %, one key, holders crash. Must break P1
   (`clockRateDriftBreaksMutualExclusion`), which shows assumption A2 is needed
   and that the P1 check works.
 

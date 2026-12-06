@@ -45,7 +45,7 @@ A2 is the one users are most likely to miss. The README says clock skew is
 safe, which is true for offsets. A clock that runs fast or slow by a fraction
 ρ shifts a lease by up to about 2ρ × lease, and the library adds no margin.
 The simulation's drift mode (`LockSimTest#clockRateDriftBreaksMutualExclusion`)
-finds a P1 violation with 2 to 10 % drift.
+finds a P1 violation with 5 to 20 % drift (seed 4).
 
 A6 is the classic limit of leases without fencing. The library cannot check
 it; callers who need more must fence the protected resource themselves.

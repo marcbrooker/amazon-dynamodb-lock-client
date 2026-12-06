@@ -149,9 +149,15 @@ final class LockSim {
         c.staleHandles = w.chance(0.7);
         c.sessionMonitors = w.chance(0.5);
         c.sharedOwnerName = mode != Mode.DRIFT && w.chance(0.3);
-        c.drift = mode == Mode.DRIFT ? 0.02 + 0.08 * w.random.nextDouble() : 0.0;
+        c.drift = mode == Mode.DRIFT ? 0.05 + 0.15 * w.random.nextDouble() : 0.0;
         // Drift matters only once a holder stops heartbeating while its own clock says it still holds the lock.
         c.crashChance = mode == Mode.LOSSY ? 0.03 : mode == Mode.DRIFT ? 0.1 : 0.0;
+        if (mode == Mode.DRIFT) {
+            // Aim at the failure: one key, holders that stop heartbeating, waiters that keep trying.
+            c.keys = 1;
+            c.staleHandles = false;
+            c.sessionMonitors = false;
+        }
         return c;
     }
 

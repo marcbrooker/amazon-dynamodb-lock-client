@@ -25,7 +25,7 @@ to parts per million), but they do happen: VMs after a pause or migration,
 ## Reproduction
 
 `verification/.../LockSimTest#clockRateDriftBreaksMutualExclusion`: with clock
-rates differing by 2 to 10 % and holders that crash, seed 93 of the drift mode
+rates differing by 5 to 20 % and holders that crash, seed 4 of the drift mode
 gives two live handles for one lock. The same seeds with equal rates pass.
 
 ## Proposed fix

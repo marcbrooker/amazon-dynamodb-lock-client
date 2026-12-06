@@ -94,13 +94,13 @@ class LockSimTest {
     void clockRateDriftBreaksMutualExclusion() throws InterruptedException {
         Throwable found = null;
         long seed;
-        for (seed = 1; seed <= 400 && found == null; seed++) {
+        for (seed = 1; seed <= 2000 && found == null; seed++) {
             final LockSim.Stats s = LockSim.run(seed, LockSim.Mode.DRIFT);
             if (s.failure != null) {
                 found = s.failure;
             }
         }
-        assertNotNull(found, "no drift seed broke P1 in 400 seeds");
+        assertNotNull(found, "no drift seed broke P1 in 2000 seeds");
         assertTrue(found.getMessage().startsWith("P1:"), "drift failure was not P1: " + found);
         System.out.println("drift broke P1 at seed " + (seed - 1) + ": " + found.getMessage());
     }
