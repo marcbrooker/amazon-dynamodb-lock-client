@@ -1580,6 +1580,14 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                     }
                 } catch (final InterruptedException e) {
                     return;
+                } catch (final IllegalStateException e) {
+                    // releaseLock marks the lock released before it stops this thread, so this thread can see a
+                    // released lock first. That is the end of this monitor, not an error.
+                    if (lock.isReleased()) {
+                        sessionMonitors.remove(monitorName, Thread.currentThread());
+                        return;
+                    }
+                    throw e;
                 }
             }
         });

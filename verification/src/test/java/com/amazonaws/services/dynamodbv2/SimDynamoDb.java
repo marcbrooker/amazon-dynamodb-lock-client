@@ -223,7 +223,10 @@ final class SimDynamoDb implements DynamoDbClient {
         if (this.world == null) {
             // Direct mode (contract tests): no time, no faults; malformed requests throw at once.
             try {
-                final R r = apply.apply();
+                final R r;
+                synchronized (this.table) { // direct mode may be called from many real threads
+                    r = apply.apply();
+                }
                 this.lastCallApplied.set(write);
                 return r;
             } catch (final SimExpressions.Invalid e) {
