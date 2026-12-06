@@ -84,6 +84,7 @@ final class LockSim {
         Throwable failure;
         String trace;
         String fullTrace;
+        java.util.List<java.nio.file.Path> tlaTraces = java.util.Collections.emptyList();
 
         @Override
         public String toString() {
@@ -126,12 +127,15 @@ final class LockSim {
     private final Map<LockItem, Held> byItem = new IdentityHashMap<>();
     private final Stats stats = new Stats();
     private long rvnCounter = 0;
+    /* The run in the TLA+ model's terms, when -Dsim.tlaTraceDir is set (not in drift mode). */
+    private final SimTrace trace;
 
     private LockSim(final SimWorld world, final Config config) {
         this.world = world;
         this.config = config;
         this.table = new SimDynamoDb.Table(TABLE, PK, config.sortKey ? SK : null);
         this.crashed = new boolean[config.clients];
+        this.trace = System.getProperty("sim.tlaTraceDir") != null && config.mode != Mode.DRIFT ? new SimTrace(world) : null;
     }
 
     /** Picks a random configuration for a mode from the world's seed. */
@@ -177,6 +181,10 @@ final class LockSim {
         if (sim.stats.failure != null) {
             sim.stats.trace = w.recentTrace();
         }
+        if (sim.trace != null) {
+            sim.stats.tlaTraces = sim.trace.write(java.nio.file.Paths.get(System.getProperty("sim.tlaTraceDir")),
+                config.mode.name().toLowerCase() + "-" + w.seed);
+        }
         return sim.stats;
     }
 
@@ -221,6 +229,7 @@ final class LockSim {
             if (this.config.sortKey) {
                 b.withSortKeyName(SK);
             }
+            conn.trace = this.trace;
             this.connections.add(conn);
             this.clocks.add(clock);
             this.clients.add(new AmazonDynamoDBLockClient(b.build()));
@@ -348,6 +357,7 @@ final class LockSim {
             this.world.trace("acquire " + pk + " skip=" + options.shouldSkipBlockingWait() + " reentrant=" + options.getReentrant()
                 + " update=" + options.getUpdateExistingLockRecord() + " delete=" + options.getDeleteLockOnRelease());
             final LockItem item = client.acquireLock(options);
+            traceHandle(c, item);
             final Held existing = this.byItem.get(item);
             if (expectedReentrant != null && item != expectedReentrant) {
                 this.world.fail(new AssertionError("P11: a reentrant acquire did not return the held handle "
@@ -456,6 +466,14 @@ final class LockSim {
         }
     }
 
+    /* Logs what the caller now holds, for trace validation: the model must agree on RVN, lease start and lease. */
+    private void traceHandle(final int c, final LockItem item) {
+        if (this.trace != null) {
+            this.trace.handle(SimDynamoDb.show(key(item.getPartitionKey())), "c" + c, item.getRecordVersionNumber(),
+                this.clocks.get(c).toGlobal(item.getLookupTime()), item.getLeaseDuration());
+        }
+    }
+
     private Map<String, AttributeValue> key(final String pk) {
         final Map<String, AttributeValue> k = new java.util.HashMap<>();
         k.put(PK, AttributeValue.builder().s(pk).build());
@@ -515,6 +533,7 @@ final class LockSim {
                 sent = null;
                 client.sendHeartbeat(item);
             }
+            traceHandle(c, item);
             // P12: a heartbeat with data (or deleteData) leaves that data on the record and on the handle.
             if (sent != null) {
                 final Map<String, AttributeValue> record = recordOf(item);

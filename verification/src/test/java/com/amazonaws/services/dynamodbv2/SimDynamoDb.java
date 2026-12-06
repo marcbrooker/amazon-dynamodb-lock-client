@@ -186,6 +186,31 @@ final class SimDynamoDb implements DynamoDbClient {
         R apply();
     }
 
+    /** What the trace needs to know about one call (see SimTrace). */
+    private static final class Traced {
+        final String key;
+        final String tableId;
+        final String kind;      // model kind for writes; "read" for reads
+        final String newRvn;
+        final String condRvn;
+        final long lease;
+        int id;
+        boolean reached;
+
+        Traced(final String key, final String tableId, final String kind, final String newRvn, final String condRvn,
+            final long lease) {
+            this.key = key;
+            this.tableId = tableId;
+            this.kind = kind;
+            this.newRvn = newRvn;
+            this.condRvn = condRvn;
+            this.lease = lease;
+        }
+    }
+
+    /** Where to log calls in the model's terms, or null. */
+    SimTrace trace;
+
     private Fault pick(final boolean write) {
         final Faults f = this.faults;
         if (f.partitioned) {
@@ -241,7 +266,33 @@ final class SimDynamoDb implements DynamoDbClient {
             .message(code).build();
     }
 
-    private <R> R call(final String op, final String what, final boolean write, final Apply<R> apply) {
+    private <R> R call(final String op, final String what, final boolean write, final Traced t, final Apply<R> apply) {
+        if (this.trace == null || t == null || this.world == null || !write) {
+            return callInner(op, what, write, this.trace == null ? null : t, apply);
+        }
+        t.id = this.trace.send(t.key, this.name, t.kind, t.newRvn, t.condRvn, t.lease);
+        String out = "err";
+        try {
+            final R r = callInner(op, what, write, t, apply);
+            out = "ok";
+            return r;
+        } catch (final ConditionalCheckFailedException e) {
+            out = "ccf";
+            throw e;
+        } catch (final SimWorld.Stopped e) {
+            out = null;
+            throw e;
+        } finally {
+            if (out != null) {
+                if (!t.reached) {
+                    this.trace.lose(t.key, this.name, t.id);
+                }
+                this.trace.reply(t.key, this.name, t.id, out);
+            }
+        }
+    }
+
+    private <R> R callInner(final String op, final String what, final boolean write, final Traced t, final Apply<R> apply) {
         this.calls++;
         this.lastCallApplied.set(false);
         if (!write) {
@@ -313,6 +364,17 @@ final class SimDynamoDb implements DynamoDbClient {
                 this.world.fail(new AssertionError("DynamoDB would reject " + op + " " + what + ": " + e.getMessage(), e));
                 throw serviceError(400, "ValidationException");
             }
+            if (t != null && write && !t.reached) {
+                this.trace.apply(t.key, this.name, t.id, error == null);
+            }
+            if (t != null) {
+                t.reached = true;
+            }
+            if (t != null && !write && fault != Fault.DROP_RESPONSE) {
+                // Only the attempt whose answer reaches the client is an observation.
+                final Map<String, AttributeValue> now = this.table.get(t.tableId);
+                this.trace.read(t.key, this.name, now == null ? null : now.get("recordVersionNumber").s());
+            }
             final long back = latency();
             if (fault == Fault.DROP_RESPONSE) {
                 pause(Math.max(back, this.faults.attemptTimeout - out));
@@ -349,7 +411,7 @@ final class SimDynamoDb implements DynamoDbClient {
         }
     }
 
-    private static String show(final Map<String, AttributeValue> key) {
+    static String show(final Map<String, AttributeValue> key) {
         final StringBuilder b = new StringBuilder();
         for (final Map.Entry<String, AttributeValue> e : new TreeMap<>(key).entrySet()) {
             b.append(e.getValue().s());
@@ -357,9 +419,56 @@ final class SimDynamoDb implements DynamoDbClient {
         return b.toString();
     }
 
+    private static String sval(final Map<String, AttributeValue> values, final String k) {
+        final AttributeValue v = values == null ? null : values.get(k);
+        return v == null ? null : v.s();
+    }
+
+    /* The model's kind for an acquire, from its condition. */
+    private static String acquireKind(final String cond) {
+        if (cond.contains("attribute_not_exists")) {
+            return "acqNew";
+        }
+        return cond.contains("#ir") ? "acqRel" : "acqExp";
+    }
+
+    /* The value an update expression SETs for an attribute, through the request's names and values. */
+    private static String setValue(final UpdateItemRequest r, final String attribute) {
+        for (final Map.Entry<String, String> n : r.expressionAttributeNames().entrySet()) {
+            if (n.getValue().equals(attribute) && n.getKey().startsWith("#k")) {
+                return sval(r.expressionAttributeValues(), ":v" + n.getKey().substring(2));
+            }
+        }
+        return null;
+    }
+
+    private Traced traced(final PutItemRequest r) {
+        final Map<String, AttributeValue> key = this.table.keyOf(r.item());
+        return new Traced(show(key), this.table.id(key), acquireKind(r.conditionExpression()),
+            sval(r.item(), "recordVersionNumber"), sval(r.expressionAttributeValues(), ":rvn"),
+            Long.parseLong(sval(r.item(), "leaseDuration")));
+    }
+
+    private Traced traced(final UpdateItemRequest r) {
+        final String u = r.updateExpression();
+        final String key = show(r.key());
+        final String id = this.table.id(r.key());
+        final String cond = sval(r.expressionAttributeValues(), ":rvn");
+        if (u.startsWith("SET #ld")) {
+            return new Traced(key, id, "hb", sval(r.expressionAttributeValues(), ":newRvn"), cond,
+                Long.parseLong(sval(r.expressionAttributeValues(), ":ld")));
+        }
+        if (u.startsWith("SET #ir")) {
+            return new Traced(key, id, "rel", null, cond, 0);
+        }
+        return new Traced(key, id, acquireKind(r.conditionExpression()), setValue(r, "recordVersionNumber"), cond,
+            Long.parseLong(setValue(r, "leaseDuration")));
+    }
+
     @Override
     public GetItemResponse getItem(final GetItemRequest request) {
-        return call("get", show(request.key()), false, () -> {
+        return call("get", show(request.key()), false,
+            this.trace == null ? null : new Traced(show(request.key()), this.table.id(request.key()), "read", null, null, 0), () -> {
             checkTable(request.tableName());
             if (!Boolean.TRUE.equals(request.consistentRead())) {
                 // Eventually consistent reads could return stale items; the client must never use them.
@@ -372,7 +481,7 @@ final class SimDynamoDb implements DynamoDbClient {
 
     @Override
     public PutItemResponse putItem(final PutItemRequest request) {
-        return call("put", show(this.table.keyOf(request.item())), true, () -> {
+        return call("put", show(this.table.keyOf(request.item())), true, this.trace == null ? null : traced(request), () -> {
             checkTable(request.tableName());
             final String id = this.table.id(this.table.keyOf(request.item()));
             final Map<String, AttributeValue> existing = this.table.get(id);
@@ -391,7 +500,7 @@ final class SimDynamoDb implements DynamoDbClient {
 
     @Override
     public UpdateItemResponse updateItem(final UpdateItemRequest request) {
-        return call("update", show(request.key()), true, () -> {
+        return call("update", show(request.key()), true, this.trace == null ? null : traced(request), () -> {
             checkTable(request.tableName());
             final String id = this.table.id(request.key());
             final Map<String, AttributeValue> existing = this.table.get(id);
@@ -413,7 +522,9 @@ final class SimDynamoDb implements DynamoDbClient {
 
     @Override
     public DeleteItemResponse deleteItem(final DeleteItemRequest request) {
-        return call("delete", show(request.key()), true, () -> {
+        return call("delete", show(request.key()), true, this.trace == null ? null
+            : new Traced(show(request.key()), this.table.id(request.key()), "del", null,
+                sval(request.expressionAttributeValues(), ":rvn"), 0), () -> {
             checkTable(request.tableName());
             final String id = this.table.id(request.key());
             final Map<String, AttributeValue> existing = this.table.get(id);

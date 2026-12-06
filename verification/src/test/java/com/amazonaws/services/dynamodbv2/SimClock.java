@@ -15,6 +15,11 @@ final class SimClock implements LockClock {
         this.rate = rate;
     }
 
+    /** Global time for a reading of this clock (rate 1 only, which is all trace validation uses). */
+    long toGlobal(final long clockTime) {
+        return clockTime - this.offset;
+    }
+
     @Override
     public long millisecondTime() {
         return this.offset + (long) Math.floor(this.world.now() * this.rate);

@@ -173,10 +173,11 @@ SendHb(a, h, l) ==
     /\ UNCHANGED <<now, rec, obsT, obsL, rbWait>>
 
 \* releaseLock: the handle stops counting as held at once (relinquish), then the conditional update or delete.
+\* The client also lets a caller release a handle again (to retry a failed release, or by mistake).
 SendRel(a, h, kind) ==
     /\ Idle(a)
     /\ kind \in {"rel", "del"}
-    /\ hd[h].ex /\ ~hd[h].rlq
+    /\ hd[h].ex                \* releaseLock may be called again on a relinquished handle
     /\ ClientOf(req[h].actor) = ClientOf(a)
     /\ NewReq(a, kind, h, hd[h].rvn, 0)
     /\ hd' = [hd EXCEPT ![h].rlq = TRUE]
