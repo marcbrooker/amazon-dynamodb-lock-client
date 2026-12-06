@@ -50,6 +50,33 @@ class BugScenarioTest {
         });
     }
 
+    /**
+     * bugs/retried-write-reports-lost-lock.md: a heartbeat applied by its first attempt, whose response was lost, is
+     * retried by the SDK; the retry fails its condition (the rvn already changed) and the client drops a lock it holds.
+     */
+    @Test
+    void aRetriedHeartbeatThatAlreadyAppliedKeepsTheLock() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(2, false);
+            final LockItem held = acquire(c0, SimHarness.options("k").build());
+            h.connection(0).script(SimDynamoDb.Fault.DROP_RESPONSE, SimDynamoDb.Fault.NONE);
+            c0.sendHeartbeat(held);
+            assertFalse(held.isExpired());
+            assertTrue(c0.hasLock("k", Optional.empty()), "the client dropped a lock that DynamoDB says it holds");
+        });
+    }
+
+    /** bugs/retried-write-reports-lost-lock.md: the same for the put that acquires a free lock. */
+    @Test
+    void aRetriedAcquireThatAlreadyAppliedGetsTheLock() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(2);
+            h.connection(0).script(SimDynamoDb.Fault.NONE, SimDynamoDb.Fault.DROP_RESPONSE, SimDynamoDb.Fault.NONE);
+            final Optional<LockItem> got = tryAcquire(c0, SimHarness.options("k").build());
+            assertTrue(got.isPresent(), "acquire failed although its write took the lock");
+        });
+    }
+
     /** bugs/stale-handle-drops-newer-lock.md: the same through sendHeartbeat on the old handle. */
     @Test
     void heartbeatingAStaleHandleKeepsTheNewerLock() {

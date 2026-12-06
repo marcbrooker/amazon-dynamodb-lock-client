@@ -994,6 +994,30 @@ public class AmazonDynamoDBLockClientTest {
         assertTrue("the item still looks held after a release that may have succeeded", item.isExpired());
     }
 
+    /*
+     * bugs/retried-write-reports-lost-lock.md: the SDK retried a heartbeat whose first attempt was applied; the retry
+     * fails its condition. The item now carries this heartbeat's rvn, so the client still holds the lock.
+     */
+    @Test
+    public void sendHeartbeat_whenRetryFailsConditionButFirstAttemptApplied_keepsLock() throws InterruptedException {
+        UUID uuid = setOwnerNameToUuid(); // rvns and owner name are both this uuid
+        AmazonDynamoDBLockClient client = getLockClient();
+        Map<String, AttributeValue> ours = new HashMap<>();
+        ours.put("customer", AttributeValue.builder().s("k").build());
+        ours.put("ownerName", AttributeValue.builder().s(uuid.toString()).build());
+        ours.put("recordVersionNumber", AttributeValue.builder().s(uuid.toString()).build());
+        ours.put("leaseDuration", AttributeValue.builder().s("10000").build());
+        when(dynamodb.getItem(ArgumentMatchers.<GetItemRequest>any()))
+            .thenReturn(GetItemResponse.builder().build())
+            .thenReturn(GetItemResponse.builder().item(ours).build());
+        when(dynamodb.updateItem(ArgumentMatchers.<UpdateItemRequest>any()))
+            .thenThrow(ConditionalCheckFailedException.builder().message("retry of an applied write").build());
+        LockItem item = client.acquireLock(AcquireLockOptions.builder("k").build());
+        client.sendHeartbeat(item);
+        assertTrue(client.hasLock("k", Optional.empty()));
+        assertFalse(item.isExpired());
+    }
+
     private AmazonDynamoDBLockClient getLockClient() {
         return spy(new AmazonDynamoDBLockClient(
             getLockClientBuilder(null)

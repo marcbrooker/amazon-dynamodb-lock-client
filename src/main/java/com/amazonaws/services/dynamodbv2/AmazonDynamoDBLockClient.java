@@ -773,7 +773,13 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
     private LockItem updateItemAndStartSessionMonitor(AcquireLockOptions options, String key, Optional<String> sortKey, boolean deleteLockOnRelease,
                                                       Optional<SessionMonitor> sessionMonitor, Optional<ByteBuffer> newLockData, String recordVersionNumber, UpdateItemRequest updateItemRequest) {
         final long lastUpdatedTime = this.clock.millisecondTime();
-        this.dynamoDB.updateItem(updateItemRequest);
+        try {
+            this.dynamoDB.updateItem(updateItemRequest);
+        } catch (final ConditionalCheckFailedException conditionalCheckFailedException) {
+            if (!this.writtenByThisRequest(key, sortKey, recordVersionNumber)) {
+                throw conditionalCheckFailedException;
+            }
+        }
         final LockItem lockItem =
                 new LockItem(this, key, sortKey, newLockData, deleteLockOnRelease, this.ownerName, this.leaseDurationInMilliseconds, lastUpdatedTime,
                         recordVersionNumber, !IS_RELEASED_INDICATOR, sessionMonitor, options.getAdditionalAttributes());
@@ -841,7 +847,13 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
     private LockItem putLockItemAndStartSessionMonitor(AcquireLockOptions options, String key, Optional<String> sortKey, boolean deleteLockOnRelease,
         Optional<SessionMonitor> sessionMonitor, Optional<ByteBuffer> newLockData, String recordVersionNumber, PutItemRequest putItemRequest) {
         final long lastUpdatedTime = this.clock.millisecondTime();
-        this.dynamoDB.putItem(putItemRequest);
+        try {
+            this.dynamoDB.putItem(putItemRequest);
+        } catch (final ConditionalCheckFailedException conditionalCheckFailedException) {
+            if (!this.writtenByThisRequest(key, sortKey, recordVersionNumber)) {
+                throw conditionalCheckFailedException;
+            }
+        }
 
         final LockItem lockItem =
             new LockItem(this, key, sortKey, newLockData, deleteLockOnRelease, this.ownerName, this.leaseDurationInMilliseconds, lastUpdatedTime,
@@ -1309,7 +1321,13 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
 
             try {
                 final long lastUpdateOfLock = this.clock.millisecondTime();
-                this.dynamoDB.updateItem(updateItemRequest);
+                try {
+                    this.dynamoDB.updateItem(updateItemRequest);
+                } catch (final ConditionalCheckFailedException conditionalCheckFailedException) {
+                    if (!this.writtenByThisRequest(lockItem.getPartitionKey(), lockItem.getSortKey(), recordVersionNumber)) {
+                        throw conditionalCheckFailedException;
+                    }
+                }
                 lockItem.updateRecordVersionNumber(recordVersionNumber, lastUpdateOfLock, leaseDurationToEnsureInMilliseconds);
                 if (deleteData) {
                     lockItem.updateData(null);
@@ -1409,6 +1427,31 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                     Thread.currentThread().interrupt();
                 }
             }
+        }
+    }
+
+    /*
+     * After a conditional write that set the record version number to recordVersionNumber failed its condition: was
+     * the write applied after all? The AWS SDK retries a call whose response was lost, and the retry of a write that
+     * already took effect fails its condition. Record version numbers are unique, so if the item now carries ours, an
+     * earlier attempt of this very request wrote it and nobody has written since. If the read fails, assume not.
+     */
+    private boolean writtenByThisRequest(final String key, final Optional<String> sortKey, final String recordVersionNumber) {
+        try {
+            final Map<String, AttributeValue> item = this.readFromDynamoDB(key, sortKey).item();
+            if (item == null || item.isEmpty() || item.containsKey(IS_RELEASED)) {
+                return false;
+            }
+            final AttributeValue rvn = item.get(RECORD_VERSION_NUMBER);
+            final AttributeValue owner = item.get(OWNER_NAME);
+            final boolean ours = rvn != null && recordVersionNumber.equals(rvn.s()) && owner != null && this.ownerName.equals(owner.s());
+            if (ours) {
+                logger.debug("A retried write failed its condition, but an earlier attempt of it was applied");
+            }
+            return ours;
+        } catch (final RuntimeException e) {
+            logger.debug("Could not check whether a conditional write was applied", e);
+            return false;
         }
     }
 

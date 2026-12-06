@@ -18,6 +18,8 @@ Each file has:
 |---|---|---|---|
 | [stale-handle-drops-newer-lock.md](stale-handle-drops-newer-lock.md) | P5, P8 | Medium | Fixed here |
 | [failed-release-leaves-handle-live.md](failed-release-leaves-handle-live.md) | P1 | High | Fixed here |
+| [retried-write-reports-lost-lock.md](retried-write-reports-lost-lock.md) | P5, P7 | Medium | Fixed here |
+| [release-returns-false-after-retried-delete.md](release-returns-false-after-retried-delete.md) | P3 | Low | Open |
 
 Severity: **High** means two holders at once (mutual exclusion broken).
 **Medium** means a held lock is lost or a promise in the docs is broken, with no
