@@ -92,7 +92,7 @@ MUTANTS = [
 
                 final Map<String, AttributeValue> key = getItemKeys(lockItem);''')]),
     ('heartbeat-ignores-rvn',
-     'heartbeat checks the owner only', 'P1/P5 (stale handles)',
+     'heartbeat checks the owner only', 'P1 (shared owner names, slow calls)',
      [(CLIENT, '''            if (this.sortKeyName.isPresent()) {
                 conditionalExpression = PK_EXISTS_AND_SK_EXISTS_AND_OWNER_NAME_SAME_AND_RVN_SAME_CONDITION;
                 expressionAttributeNames.put(SK_PATH_EXPRESSION_VARIABLE, sortKeyName.get());
@@ -133,7 +133,7 @@ MUTANTS = [
      [(ITEM, '    public boolean isExpired() {\n        if (this.isReleased || this.relinquished) {',
        '    public boolean isExpired() {\n        if (false) {')]),
     ('waiter-skips-lease-wait-budget',
-     'acquireLock no longer adds the lease to its wait budget', 'none: liveness only (see table)',
+     'acquireLock no longer adds the lease to its wait budget', 'P6 (crashed holders)',
      [(CLIENT, 'millisecondsToWait += existingLock.get().getLeaseDuration();', 'millisecondsToWait += 0;')]),
     # Undo each fix in bugs/: the tests must notice.
     ('undo-fix-stale-handle-identity',
