@@ -102,7 +102,24 @@ handle that stays live, a waiter that gives up early, and undoing each fix in
 the timing rule; one (`heartbeat-ignores-rvn`) survived until the simulation
 gave clients a shared owner name.
 
-PIT: see the table at the end, which lists what survives and why.
+PIT (all default mutators on the client, `LockItem` and the options class,
+tests `LockSimTest`, `BugScenarioTest`, `LeaseTimingTest`): 356 mutants, 225
+killed (63 %), 80 % line coverage, about 17 minutes. The first run, before the
+oracle checked data, write form, reentrancy and `ensure`, killed 55 %. The added
+checks found [update-acquire-keeps-old-data](../bugs/update-acquire-keeps-old-data.md).
+The survivors:
+
+| Survivors | Count | Why |
+|---|---|---|
+| Not exercised: table admin, scan and query, `close`, `equals`, `toString` | 28 | Outside the spec; the original unit and integration tests cover some |
+| Session-monitor plumbing | 15 | The simulation does not time callbacks (they run on a platform thread). Several are equivalent: since the monitor fix, a monitor exits on its own once its lock is released |
+| Observation-cache eviction | 13 | The simulation never fills the 10,000-entry cache |
+| `holdLockOnServiceUnavailable` | 9 | Not simulated (allows two holders by design) |
+| Builders, getters, owner-name default | 15 | Configuration paths the simulation does not vary |
+| Core methods (`acquireLock`, `sendHeartbeat`, `releaseLock`, `ensure`, `isExpired`, ...) | 51 | Mostly `>` versus `>=` on time (1 ms at simulated resolution, inside every latency margin, so effectively equivalent), arithmetic in error messages, and removals on paths where the lock is already lost (the next heartbeat removes it again). A few are real gaps: the `LockCurrentlyUnavailableException` branch for a skip-blocking acquire that loses a race is rarely reached |
+
+The hand mutants are the stronger check for safety: every one of them breaks
+P1 to P13 in a way a user would notice, and all 20 are caught.
 
 ## What found what
 
