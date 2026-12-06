@@ -52,13 +52,15 @@ final class LockSim {
         boolean staleHandles = true;
         boolean sessionMonitors = true;
         double crashChance = 0.0;
+        /** All clients use one owner name, as when users set it to a shared hostname. Breaks A3 on purpose. */
+        boolean sharedOwnerName = false;
 
         @Override
         public String toString() {
             return "mode=" + mode + " clients=" + clients + " actorsPerClient=" + actorsPerClient + " keys=" + keys + " sortKey="
                 + sortKey + " backgroundHeartbeat=" + backgroundHeartbeat + " lease=" + lease + " period=" + heartbeatPeriod
                 + " duration=" + duration + " drift=" + drift + " staleHandles=" + staleHandles + " sessionMonitors="
-                + sessionMonitors + " crashChance=" + crashChance;
+                + sessionMonitors + " crashChance=" + crashChance + " sharedOwnerName=" + sharedOwnerName;
         }
     }
 
@@ -146,6 +148,7 @@ final class LockSim {
         c.duration = w.between(15_000, 40_000);
         c.staleHandles = w.chance(0.7);
         c.sessionMonitors = w.chance(0.5);
+        c.sharedOwnerName = mode != Mode.DRIFT && w.chance(0.3);
         c.drift = mode == Mode.DRIFT ? 0.02 + 0.08 * w.random.nextDouble() : 0.0;
         // Drift matters only once a holder stops heartbeating while its own clock says it still holds the lock.
         c.crashChance = mode == Mode.LOSSY ? 0.03 : mode == Mode.DRIFT ? 0.1 : 0.0;
@@ -199,7 +202,8 @@ final class LockSim {
             final double rate = 1.0 + (this.config.drift == 0 ? 0 : (this.world.random.nextDouble() * 2 - 1) * this.config.drift);
             final SimClock clock = new SimClock(this.world, this.world.between(0, 1_000_000_000L), rate);
             final AmazonDynamoDBLockClientOptions.AmazonDynamoDBLockClientOptionsBuilder b =
-                new AmazonDynamoDBLockClientOptions.AmazonDynamoDBLockClientOptionsBuilder(conn, TABLE, "owner-c" + i,
+                new AmazonDynamoDBLockClientOptions.AmazonDynamoDBLockClientOptionsBuilder(conn, TABLE,
+                    this.config.sharedOwnerName ? "shared-owner" : "owner-c" + i,
                     this.world.threadCreator())
                     .withPartitionKeyName(PK)
                     .withLeaseDuration(this.config.lease)
