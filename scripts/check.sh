@@ -7,7 +7,7 @@
 #   scripts/check.sh --all      # full + PIT mutation coverage                          ~40 min
 #
 # Needs JDK 11 for the original build (PowerMock does not run on newer JDKs) and JDK 24+ for verification/.
-# Set JDK11_HOME and JDK25_HOME, or put them at ~/.local/opt/jdk11 and ~/.local/opt/jdk25.
+# Set JDK11_HOME and JDK25_HOME (and MAVEN_HOME if mvn is not on PATH), or put them at ~/.local/opt/{jdk11,jdk25,maven}.
 set -euo pipefail
 
 mode=${1:---quick}
@@ -15,6 +15,9 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 jdk11=${JDK11_HOME:-$HOME/.local/opt/jdk11}
 jdk25=${JDK25_HOME:-$HOME/.local/opt/jdk25}
 seeds=${SIM_SEEDS:-300}
+if ! command -v mvn > /dev/null; then
+    export PATH=${MAVEN_HOME:-$HOME/.local/opt/maven}/bin:$PATH
+fi
 logs=$(mktemp -d "${TMPDIR:-/tmp}/lock-check.XXXXXX")
 
 step() {
