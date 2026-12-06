@@ -151,7 +151,7 @@ MUTANTS = [
      [(CLIENT, '            return ours;\n', '            return false;\n')]),
 ]
 
-TESTS = 'LockSimTest#calm+lossy,BugScenarioTest'
+TESTS = 'LockSimTest#calm+lossy,BugScenarioTest,LeaseTimingTest'
 
 
 def run(cmd, cwd, env, log):

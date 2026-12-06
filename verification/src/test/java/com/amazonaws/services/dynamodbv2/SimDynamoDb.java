@@ -50,6 +50,8 @@ final class SimDynamoDb implements DynamoDbClient {
         long attemptTimeout = 200;
         int maxAttempts = 1;
         long backoff = 25;
+        /** How long a SLOW_RESPONSE attempt's answer takes, after the write is applied. */
+        long slowResponse = 0;
         /** When true every attempt is lost: the client is cut off from the table. */
         volatile boolean partitioned;
 
@@ -114,7 +116,7 @@ final class SimDynamoDb implements DynamoDbClient {
     }
 
     /** What happens to one attempt. */
-    enum Fault { NONE, DROP_REQUEST, DROP_RESPONSE, THROTTLE, E500_BEFORE, E500_AFTER, E503 }
+    enum Fault { NONE, DROP_REQUEST, DROP_RESPONSE, THROTTLE, E500_BEFORE, E500_AFTER, E503, SLOW_RESPONSE }
 
     /* Faults for the next attempts, used before any random fault; for scripted scenario tests. */
     private final java.util.ArrayDeque<Fault> script = new java.util.ArrayDeque<>();
@@ -318,7 +320,7 @@ final class SimDynamoDb implements DynamoDbClient {
                 last = SdkClientException.builder().message("simulated: response lost (attempt timeout)").build();
                 continue;
             }
-            pause(back);
+            pause(fault == Fault.SLOW_RESPONSE ? Math.max(back, this.faults.slowResponse) : back);
             if (fault == Fault.E500_AFTER) {
                 this.world.trace(this.name + " " + op + " " + what + " attempt " + attempt + " 500 after apply");
                 last = serviceError(500, "InternalServerError");
