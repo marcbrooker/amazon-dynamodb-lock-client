@@ -109,8 +109,7 @@ MUTANTS = [
             final String recordVersionNumber = this.generateRecordVersionNumber();''')]),
     ('holder-lease-doubled',
      'a handle stays live for twice its lease', 'P1',
-     [(ITEM, 'return this.clock.millisecondTime() - this.lookupTime.get() > this.leaseDuration.get();'.replace('this.clock.millisecondTime()', 'this.now()'),
-       'return this.now() - this.lookupTime.get() > 2 * this.leaseDuration.get();')]),
+     [(ITEM, 'return this.now() - l.lookupTime > l.duration;', 'return this.now() - l.lookupTime > 2 * l.duration;')]),
     ('heartbeat-writes-half-lease',
      'heartbeat stores half the lease the holder uses', 'P1',
      [(CLIENT, 'AttributeValue.builder().s(String.valueOf(leaseDurationToEnsureInMilliseconds)).build());',
@@ -144,6 +143,58 @@ MUTANTS = [
      'bugs/update-acquire-keeps-old-data.md: keep old data on an update-form acquire', 'P12, scenarios',
      [(CLIENT, '        if (newLockData.isPresent()) {\n            return updateExpression;\n        }\n',
        '        if (true) {\n            return updateExpression;\n        }\n')]),
+    ('undo-fix-adopt-failed-heartbeat',
+     'bugs/failed-heartbeat-applied-drops-lock.md: never adopt an earlier failed heartbeat', 'P15, scenarios',
+     [(ITEM, '            if (h.recordVersionNumber.equals(recordVersionNumber)) {', '            if (false) {')]),
+    ('undo-fix-late-acquire',
+     'bugs/late-acquire-replaces-newer-lock.md: install an acquire answered after its lease', 'P15, scenarios',
+     [(CLIENT, '''        if (lockItem.isExpired()) {
+            // The answer came after the lease this acquire started had already run out, so another client, or
+            // another thread of this one, may hold the lock now. Do not install it over a newer acquisition.
+            throw new LockNotGrantedException("The lock's lease ran out before the acquire's answer arrived");
+        }
+        this.locks.put(lockItem.getUniqueIdentifier(), lockItem);
+        this.notMyLocks.remove(lockItem.getUniqueIdentifier());
+        this.tryAddSessionMonitor(lockItem.getUniqueIdentifier(), lockItem);
+        return this.unlessClosed(lockItem);
+    }
+
+    /**''', '''        this.locks.put(lockItem.getUniqueIdentifier(), lockItem);
+        this.notMyLocks.remove(lockItem.getUniqueIdentifier());
+        this.tryAddSessionMonitor(lockItem.getUniqueIdentifier(), lockItem);
+        return this.unlessClosed(lockItem);
+    }
+
+    /**''')]),
+    ('undo-fix-close-acquire',
+     'bugs/close-races.md: an acquire during close() keeps its lock', 'P18, scenarios',
+     [(CLIENT, '''        if (!this.shuttingDown) {
+            return lockItem;
+        }''', '''        if (true) {
+            return lockItem;
+        }''')]),
+    ('undo-fix-close-monitors',
+     'bugs/close-races.md: close() leaves monitors of failed releases running', 'P18, scenarios',
+     [(CLIENT, '''            for (final String name : new ArrayList<>(this.sessionMonitors.keySet())) {
+                this.removeKillSessionMonitor(name);
+            }''', '')]),
+    ('undo-fix-getlock-view',
+     'bugs/getlock-view-looks-held.md: a getLock view is not marked relinquished', 'P17, scenarios',
+     [(CLIENT, '''                lockItem.get().relinquish();
+''', '')]),
+    ('undo-fix-besteffort',
+     'bugs/besteffort-release-throws.md: bestEffort ignores client errors only', 'P16, scenarios',
+     [(CLIENT, '''            } catch (final SdkException sdkException) {
+                // ReleaseLockOptions.withBestEffort''', '''            } catch (final SdkClientException sdkException) {
+                // ReleaseLockOptions.withBestEffort''')]),
+    ('undo-fix-danger-at-lease-end',
+     'bugs/session-monitor-misses-short-lease.md: danger zone only at the safe time', 'P9, scenarios',
+     [(ITEM, '        return Math.min(untilDangerFromLease, untilExpiry);', '        return untilDangerFromLease;')]),
+    ('undo-fix-second-release',
+     'bugs/second-release-rewrites-data.md: release an already released handle again', 'scenarios',
+     [(CLIENT, '''            if (lockItem.isReleased()) {
+                // Already released by an earlier call that succeeded.''', '''            if (false) {
+                // Already released by an earlier call that succeeded.''')]),
     ('undo-fix-read-back',
      'bugs/retried-write-reports-lost-lock.md: never treat a failed condition as our own write', 'scenarios',
      [(CLIENT, '            return ours;\n', '            return false;\n')]),
