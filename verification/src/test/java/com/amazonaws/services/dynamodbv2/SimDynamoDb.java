@@ -133,6 +133,8 @@ final class SimDynamoDb implements DynamoDbClient {
     /* Whether any attempt of the last call made on each thread was applied to the table. */
     private final ThreadLocal<Boolean> lastCallApplied = ThreadLocal.withInitial(() -> false);
     long calls;
+    /** Attempts made, counting SDK retries. */
+    long attempts;
 
     /** A connection with no world: every call is applied at once, with no faults. For contract tests. */
     SimDynamoDb(final Table table) {
@@ -316,6 +318,7 @@ final class SimDynamoDb implements DynamoDbClient {
             if (attempt > 1) {
                 pause(this.world.between(0, this.faults.backoff));
             }
+            this.attempts++;
             final Fault fault = pick(write);
             final long out = latency();
             if (fault == Fault.DROP_REQUEST) {
