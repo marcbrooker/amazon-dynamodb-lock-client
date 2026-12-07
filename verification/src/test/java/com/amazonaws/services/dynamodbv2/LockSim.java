@@ -726,7 +726,10 @@ final class LockSim {
             } else {
                 this.stats.releaseFalse++;
                 // P3: false means someone else had the lock, so this call changed nothing.
-                if (conn.lastCallApplied()) {
+                // Did this call write the lock? (Judged by the table, not a per-thread flag: a release of an already
+                // released handle makes no call at all.)
+                final java.util.List<String> mine = this.table.writers(id).subList(writesBefore, this.table.writers(id).size());
+                if (mine.contains(Thread.currentThread().getName())) {
                     // bugs/release-returns-false-after-retried-delete.md. Since the fix, false after an applied attempt
                     // happens only if another client wrote the lock between that attempt and the retry: the client
                     // cannot tell that from "someone else had it first". If nobody else wrote it, false is a bug.
