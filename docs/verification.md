@@ -205,6 +205,30 @@ structure and is the place to add them.
 TLAPS 1.6.0-pre needs glibc 2.38; `scripts/tlaps.sh` runs it in an Ubuntu 24.04
 container when the host's glibc is older.
 
+## Specular
+
+[Specular](https://github.com/marcbrooker/Specular) (an agent that writes TLA+ models of code, checks them, and tries
+to reproduce what it finds) ran on this repository on 2026-12-07 with `--agent=kiro-cli`, starting from our model
+(`--byom`, see `verification/specular/guidance.md`). It extended the model to the client's `locks` map, session
+monitors, the observation cache, `close()`, lock data and several keys, and listed 17 candidates (D-1 to D-17). Its
+model is kept in `verification/tla/specular/` for reference; it describes the code before the fixes below.
+
+Each candidate was then checked against this repository's own tests. For most, the existing checks could not see the
+problem, so new ones were added first; each confirmed candidate has a scenario that fails before its fix:
+
+| Added | Catches |
+|---|---|
+| P15 oracle: a live handle that owns the lock is tracked | D-4 (lossy seed 6), D-1 (lossy seed 31), D-3 |
+| P16 oracle: bestEffort never throws | D-15 (lossy seed 107) |
+| P17 oracle and clock offsets near zero | D-11 (calm seed 2) |
+| P18 oracle and a client closed mid-run | D-6 (lossy seed 23), D-7, D-8 |
+| Session-monitor callbacks on simulated threads; P9 oracle | D-5, D-10 |
+| P19 oracle; second releases with data | D-14 |
+| More threads per client, 1-2 entry observation cache with up to 4 keys | D-1, D-17 |
+| Fray test with a per-thread clock | D-12 (iteration 171) |
+
+The fixes, and what became of the three candidates that are not bugs, are in `bugs/README.md`.
+
 ## What found what
 
 | Bug | Found by |

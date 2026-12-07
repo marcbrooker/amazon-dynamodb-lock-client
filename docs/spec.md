@@ -126,9 +126,11 @@ handle for the same lock held by the same client. *(expected)*
 
 **P9. Session monitor.** The danger-zone callback runs at most once per
 acquisition, only after `safeTimeWithoutHeartbeat` without a successful
-heartbeat, and is not stopped by operations on other handles.
-*Source:* `AcquireLockOptions.withSessionMonitor` Javadoc. *Checked:* scenario
-(stale-handle case), Fray (release race).
+heartbeat (or at the lease's end, if a heartbeat stored a shorter lease), never
+after a release that returned `true`, before an unreleased lease runs out, and
+is not stopped by operations on other handles.
+*Source:* `AcquireLockOptions.withSessionMonitor` Javadoc. *Checked:* sim
+(callbacks run on simulated threads), scenario, Fray (release race).
 
 **P11. hasLock and reentrancy.** `hasLock(key)` is true only while the client
 holds the lock through a live handle. An acquire with `withReentrant(true)`
@@ -147,6 +149,28 @@ with data, the record and the handle hold that data.
 **P13. ensure.** `LockItem.ensure(t)` sends a heartbeat with lease `t` exactly
 when less than `t` of the current lease is left, and otherwise does nothing.
 *Source:* `ensure` Javadoc. *Checked:* sim.
+
+**P15. A held lock is tracked.** A live handle whose acquisition still owns the lock in DynamoDB (its RVN, or one
+its heartbeats wrote) is the `LockItem` the client keeps in its map, and so heartbeats. *(expected)* The client must
+not silently stop keeping a lock it holds.
+*Checked:* sim (every step, every mode), scenario.
+
+**P16. bestEffort never throws.** A release with `bestEffort` returns instead of throwing, whatever DynamoDB answers.
+*Source:* `ReleaseLockOptions.withBestEffort` ("any exception when calling DynamoDB will be ignored").
+*Checked:* sim, scenario.
+
+**P17. Views do not look held.** A `LockItem` from `getLock` for a lock this client does not hold reports
+`isExpired() == true`, whatever the clock reads.
+*Source:* `getLock` Javadoc. *Checked:* sim (with clock offsets near zero), scenario.
+
+**P18. close() finishes the client.** After `close()` returns, the client tracks no lock, no session monitor is
+registered, the heartbeat thread has stopped, and none of its handles is live, even with other threads acquiring,
+heartbeating and releasing at the same time.
+*Source:* `close()` Javadoc ("Releases all of the locks"). *Checked:* sim (a client closed mid-run), scenario.
+
+**P19. A consistent acquire keeps the released data.** With `acquireReleasedLocksConsistently` and `replaceData =
+false`, an acquire of a released lock keeps the data that lock held when it was taken.
+*Source:* option Javadoc. *Checked:* sim, scenario.
 
 **P10. Thread safety.** Any mix of calls from many threads on one client leaves
 it in a state where P1 to P9 still hold, and no call throws an exception other

@@ -1,0 +1,248 @@
+{
+  "abbreviations": {
+    "C": "src/main/java/com/amazonaws/services/dynamodbv2/AmazonDynamoDBLockClient.java",
+    "LI": "src/main/java/com/amazonaws/services/dynamodbv2/LockItem.java",
+    "SM": "src/main/java/com/amazonaws/services/dynamodbv2/SessionMonitor.java"
+  },
+  "defects": [
+    {
+      "id": "D-1",
+      "location": [
+        "C:787",
+        "C:863"
+      ],
+      "trigger": "Two threads of one client acquire one key; the first's write answer is slow; the second steals the first's (expired) lock",
+      "wrong_behavior": "The first's `locks.put` replaces the second's live LockItem; the second is never heartbeated and `hasLock` is false",
+      "evidence": "`C:787/863` put overwrites; removal side fixed in 706138a only",
+      "category": "concurrency",
+      "verification": "MC",
+      "scenario": "S1",
+      "known": "none (relative of bugs/stale-handle-drops-newer-lock.md)"
+    },
+    {
+      "id": "D-2",
+      "location": [
+        "C:1536",
+        "C:1557-1559",
+        "C:1541-1542"
+      ],
+      "trigger": "Same as D-1, or two acquisitions interleaving in `tryAddSessionMonitor`",
+      "wrong_behavior": "Kill-by-name stops the newer live acquisition's monitor; or the later `put` orphans the other monitor",
+      "evidence": "`tryAddSessionMonitor` kills by name, not identity",
+      "category": "concurrency",
+      "verification": "MC",
+      "scenario": "S1",
+      "known": null
+    },
+    {
+      "id": "D-3",
+      "location": [
+        "C:1294-1302` vs `C:1370"
+      ],
+      "trigger": "A heartbeat is in flight under `synchronized`; its answer arrives after the old lease; meanwhile another thread's `sendHeartbeat`/`ensure` runs the unsynchronized pre-check",
+      "wrong_behavior": "The pre-check removes the item from `locks` and kills its monitor; the in-flight heartbeat then succeeds and the item is live again but never heartbeated",
+      "evidence": "Pre-check outside the monitor; `updateRecordVersionNumber` afterwards",
+      "category": "concurrency",
+      "verification": "MC",
+      "scenario": "S2",
+      "known": null
+    },
+    {
+      "id": "D-4",
+      "location": [
+        "C:1384-1392",
+        "C:1366",
+        "C:1376-1382"
+      ],
+      "trigger": "A heartbeat is applied but answered `err` (lost response / 500 after retries)",
+      "wrong_behavior": "The item keeps its old RVN; the next heartbeat fails its condition, the read-back compares only with the new RVN, and the client reports \"Someone else acquired the lock\", drops the lock and kills its monitor while DynamoDB records it as this client's",
+      "evidence": "Read-back checks only the current request's RVN",
+      "category": "protocol",
+      "verification": "MC",
+      "scenario": "S2, S6",
+      "known": "Relative of bugs/retried-write-reports-lost-lock.md (that fix covers the `ccf` answer only)"
+    },
+    {
+      "id": "D-5",
+      "location": [
+        "C:1294-1300",
+        "C:1056-1060"
+      ],
+      "trigger": "A release throws (SdkClientException) after the heartbeat thread copied `locks`",
+      "wrong_behavior": "The heartbeat thread's pre-check kills the monitor that `releaseLock` deliberately kept for callers that rely on it after an exception",
+      "evidence": "Comment C:1056-1060 states the intent",
+      "category": "concurrency",
+      "verification": "CR",
+      "scenario": null,
+      "known": null
+    },
+    {
+      "id": "D-6",
+      "location": [
+        "C:1086",
+        "C:1456-1467",
+        "C:453"
+      ],
+      "trigger": "An acquire completes after `releaseAllLocks` copied `locks`, or after close()",
+      "wrong_behavior": "The lock stays held in DynamoDB and in `locks` (`hasLock` true) while the heartbeat thread is stopped; it lapses silently",
+      "evidence": "No shutdown check in acquire; snapshot release",
+      "category": "concurrency",
+      "verification": "MC",
+      "scenario": "S4",
+      "known": null
+    },
+    {
+      "id": "D-7",
+      "location": [
+        "C:1045-1047",
+        "C:1052",
+        "C:1089"
+      ],
+      "trigger": "close() while a lock was stolen (release returns false) or the release write fails",
+      "wrong_behavior": "The session monitor thread keeps running after close() returns and may fire",
+      "evidence": "Early return skips `removeKillSessionMonitor`",
+      "category": "concurrency",
+      "verification": "MC",
+      "scenario": "S4, S5",
+      "known": null
+    },
+    {
+      "id": "D-8",
+      "location": [
+        "C:1462-1467"
+      ],
+      "trigger": "The thread calling close() is interrupted during `join`",
+      "wrong_behavior": "close() returns while the heartbeat thread may still be running (it was interrupted, but not yet stopped)",
+      "evidence": "`catch InterruptedException` re-interrupts and returns",
+      "category": "low-level",
+      "verification": "CR",
+      "scenario": null,
+      "known": null
+    },
+    {
+      "id": "D-9",
+      "location": [
+        "C:1045-1047",
+        "LI:411-418"
+      ],
+      "trigger": "releaseLock gets `ccf` (lock stolen, or an applied release retried after another client acquired)",
+      "wrong_behavior": "The item is relinquished but not released; its monitor fires the danger-zone callback after the release returned",
+      "evidence": "Monitor checks `isReleased` only",
+      "category": "concurrency",
+      "verification": "MC",
+      "scenario": "S5",
+      "known": null
+    },
+    {
+      "id": "D-10",
+      "location": [
+        "C:492",
+        "C:1597-1604",
+        "SM:80",
+        "C:1294-1300"
+      ],
+      "trigger": "A heartbeat or `ensure` with a lease shorter than `safeTimeWithoutHeartbeat`",
+      "wrong_behavior": "The item expires before the danger zone; the expiry path kills the monitor; the callback never fires for a lock that was lost",
+      "evidence": "Safe time validated against the client lease only",
+      "category": "protocol",
+      "verification": "MC",
+      "scenario": "S5",
+      "known": null
+    },
+    {
+      "id": "D-11",
+      "location": [
+        "C:1123",
+        "util/LockClientUtils.java` (`System.nanoTime()/1e6`)"
+      ],
+      "trigger": "`getLock` returns a view of a lock this client does not hold while the JVM's nanoTime-based clock is below the lease (arbitrary origin, may be small or negative)",
+      "wrong_behavior": "The view reports `isExpired() == false`, which the `getLock` Javadoc tells callers to use as \"I have the lock\"; the reentrant path (C:461-464) can return such a view as a handle",
+      "evidence": "Lookup time set to 0 instead of a past-expiry value",
+      "category": "low-level",
+      "verification": "CR",
+      "scenario": null,
+      "known": null
+    },
+    {
+      "id": "D-12",
+      "location": [
+        "LI:349-356",
+        "LI:248-252"
+      ],
+      "trigger": "A heartbeat that asks for a shorter lease is answered slowly; a reader calls `isExpired()` between the two stores",
+      "wrong_behavior": "The reader sees the new lookup time with the old (longer) lease and reports the item live after the write's lease ended",
+      "evidence": "Separate atomic stores, reader not synchronized",
+      "category": "concurrency",
+      "verification": "MC",
+      "scenario": "S6",
+      "known": null
+    },
+    {
+      "id": "D-13",
+      "location": [
+        "C:533-542",
+        "C:713-729",
+        "C:216-219"
+      ],
+      "trigger": "`acquireReleasedLocksConsistently = false`, or an expired-path acquire, with `replaceData = false`; another owner releases with data between the read and the write",
+      "wrong_behavior": "The acquire writes the data from its read, overwriting the newer release data",
+      "evidence": "Conditions do not pin data; expired path lacks `isReleased`",
+      "category": "protocol",
+      "verification": "MC",
+      "scenario": "S7",
+      "known": "Partly documented (docs/spec.md \"Not covered\")"
+    },
+    {
+      "id": "D-14",
+      "location": [
+        "C:995-1015"
+      ],
+      "trigger": "`releaseLock` with data is called again on an already released handle (retry by the caller, or two threads)",
+      "wrong_behavior": "The second release rewrites the data of a released item (same RVN), so a consistent acquirer that read the first data overwrites the second",
+      "evidence": "Release condition checks RVN and owner, not `isReleased`",
+      "category": "protocol",
+      "verification": "MC",
+      "scenario": "S7",
+      "known": null
+    },
+    {
+      "id": "D-15",
+      "location": [
+        "C:1048-1053"
+      ],
+      "trigger": "`bestEffort` release whose write ends in an `AwsServiceException` (HTTP 500 after retries, throttling)",
+      "wrong_behavior": "The exception propagates instead of the documented best-effort `true`",
+      "evidence": "Only `SdkClientException` is caught",
+      "category": "low-level",
+      "verification": "CR",
+      "scenario": null,
+      "known": null
+    },
+    {
+      "id": "D-16",
+      "location": [
+        "C:1294-1300` comment"
+      ],
+      "trigger": "The comment says the monitor \"has already had its chance to fire\" when the item expired",
+      "wrong_behavior": "False when D-10 applies (lease < safe time) or when the monitor was killed by D-2",
+      "evidence": "Code comment vs. behavior",
+      "category": "low-level",
+      "verification": "CR",
+      "scenario": null,
+      "known": null
+    },
+    {
+      "id": "D-17",
+      "location": [
+        "C:647-671"
+      ],
+      "trigger": "More stale keys than `maxLockObservationCacheSize` are polled in rotation with `shouldSkipBlockingWait`",
+      "wrong_behavior": "Each poll evicts an observation another key needs; none of the stale locks is ever taken (P6 progress)",
+      "evidence": "Eviction removes arbitrary entries",
+      "category": "low-level",
+      "verification": "CR",
+      "scenario": null,
+      "known": null
+    }
+  ]
+}
