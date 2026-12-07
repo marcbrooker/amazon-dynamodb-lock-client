@@ -265,6 +265,55 @@ public class LockItem implements Closeable {
         this.isReleased = true;
     }
 
+    /* A heartbeat whose call failed but which may have been applied. */
+    private static final class UnansweredHeartbeat {
+        final String recordVersionNumber;
+        final long sendTime;
+        final long leaseDuration;
+        final boolean setsData;
+        final ByteBuffer data;
+
+        UnansweredHeartbeat(final String recordVersionNumber, final long sendTime, final long leaseDuration,
+            final boolean setsData, final ByteBuffer data) {
+            this.recordVersionNumber = recordVersionNumber;
+            this.sendTime = sendTime;
+            this.leaseDuration = leaseDuration;
+            this.setsData = setsData;
+            this.data = data;
+        }
+    }
+
+    /* Heartbeats sent since the last one known to have succeeded whose calls failed. Guarded by this item. */
+    private final java.util.List<UnansweredHeartbeat> unansweredHeartbeats = new java.util.ArrayList<>();
+
+    synchronized void addUnansweredHeartbeat(final String recordVersionNumber, final long sendTime, final long leaseDuration,
+        final boolean setsData, final ByteBuffer data) {
+        this.unansweredHeartbeats.add(new UnansweredHeartbeat(recordVersionNumber, sendTime, leaseDuration, setsData, data));
+    }
+
+    synchronized void clearUnansweredHeartbeats() {
+        this.unansweredHeartbeats.clear();
+    }
+
+    /*
+     * If one of the failed heartbeats wrote this record version number, take on what it wrote (RVN, lease counted from
+     * its send time, data) and return true. All of them carried this item's RVN as their condition, so at most one of
+     * them can have been applied.
+     */
+    synchronized boolean adoptUnansweredHeartbeat(final String recordVersionNumber) {
+        for (final UnansweredHeartbeat h : this.unansweredHeartbeats) {
+            if (h.recordVersionNumber.equals(recordVersionNumber)) {
+                this.unansweredHeartbeats.clear();
+                updateRecordVersionNumber(h.recordVersionNumber, h.sendTime, h.leaseDuration);
+                if (h.setsData) {
+                    updateData(h.data);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
     /*
      * Makes this item expire no later than the given time (on the owning client's clock). Never extends it.
      */

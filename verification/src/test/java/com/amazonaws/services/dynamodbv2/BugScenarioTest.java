@@ -135,6 +135,58 @@ class BugScenarioTest {
         });
     }
 
+    /**
+     * bugs/failed-heartbeat-applied-drops-lock.md (Specular D-4, found by P15): a heartbeat is applied but every
+     * answer is lost, so the call fails; the next heartbeat's condition names the old RVN and fails. The client must
+     * recognize its own earlier write and keep the lock.
+     */
+    @Test
+    void aHeartbeatAppliedWithLostAnswersDoesNotDropTheLock() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1, false);
+            final LockItem held = acquire(c0, SimHarness.options("k").build());
+            h.connection(0).script(SimDynamoDb.Fault.DROP_RESPONSE);
+            assertThrows(software.amazon.awssdk.core.exception.SdkClientException.class, () -> c0.sendHeartbeat(held));
+            c0.sendHeartbeat(held);
+            assertTrue(c0.hasLock("k", Optional.empty()), "the client dropped a lock it still holds");
+            assertFalse(held.isExpired());
+        });
+    }
+
+    /**
+     * bugs/heartbeat-precheck-race.md (Specular D-3): a slow heartbeat is in flight when its lease runs out; another
+     * thread's sendHeartbeat sees the item expired and drops it; the slow heartbeat then succeeds. The live item must
+     * still be tracked.
+     */
+    @Test
+    void aHeartbeatThatLandsAfterAnotherThreadGaveUpKeepsTheLockTracked() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1, false);
+            final LockItem held = acquire(c0, SimHarness.options("k").build());
+            // Heartbeat at 0.6 lease; its answer comes 0.5 lease later, after the old lease ran out but well inside
+            // the new one.
+            h.sleep(SimHarness.LEASE * 6 / 10);
+            h.connection(0).faults.slowResponse = SimHarness.LEASE / 2;
+            h.connection(0).script(SimDynamoDb.Fault.SLOW_RESPONSE);
+            final boolean[] done = {false};
+            h.world.startActor("slow-heartbeat", () -> {
+                c0.sendHeartbeat(held);
+                done[0] = true;
+            });
+            h.sleep(SimHarness.LEASE * 45 / 100); // the old lease has run out; the heartbeat's answer has not come
+            try {
+                c0.sendHeartbeat(held); // before the fix: throws at once; after: waits for the slow one, then succeeds
+            } catch (final LockNotGrantedException expectedBeforeTheFix) {
+                // fine either way; the check is below
+            }
+            while (!done[0]) {
+                h.sleep(10);
+            }
+            assertTrue(held.isExpired() || c0.hasLock("k", Optional.empty()),
+                "the item is live again but its client no longer tracks or heartbeats it");
+        });
+    }
+
     /** bugs/stale-handle-drops-newer-lock.md: the same through sendHeartbeat on the old handle. */
     @Test
     void heartbeatingAStaleHandleKeepsTheNewerLock() {

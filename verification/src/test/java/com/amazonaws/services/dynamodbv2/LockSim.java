@@ -103,6 +103,8 @@ final class LockSim {
         final LockItem item;
         final String key;
         final long acquiredAt;
+        /* The RVN the acquire wrote: the start of this acquisition's RVN chain in the table. */
+        final String acquireRvn;
         boolean releaseCalled;
 
         Held(final int client, final LockItem item, final String key, final long acquiredAt) {
@@ -110,6 +112,7 @@ final class LockSim {
             this.item = item;
             this.key = key;
             this.acquiredAt = acquiredAt;
+            this.acquireRvn = item.getRecordVersionNumber();
         }
 
         @Override
@@ -702,6 +705,24 @@ final class LockSim {
                         return;
                     }
                 }
+            }
+        }
+        // P15: a live handle whose acquisition still owns the lock in the table is the one the client tracks (and
+        // so heartbeats). Otherwise the client has silently stopped keeping a lock it holds.
+        for (final Held h : this.held) {
+            if (h.releaseCalled || this.crashed[h.client] || h.item.isExpired()) {
+                continue;
+            }
+            final Map<String, AttributeValue> rec = this.table.get(this.table.id(key(h.item.getPartitionKey())));
+            if (rec == null || rec.containsKey("isReleased")
+                || !this.table.sameAcquisition(h.acquireRvn, rec.get("recordVersionNumber").s())) {
+                continue;
+            }
+            final LockItem tracked = SimInternals.heldLock(this.clients.get(h.client), h.item.getUniqueIdentifier());
+            if (tracked != h.item) {
+                this.world.fail(new AssertionError("P15: a live handle that still owns the lock is not tracked by its client"
+                    + " (tracked: " + (tracked == null ? "nothing" : this.byItem.get(tracked)) + "): " + h));
+                return;
             }
         }
         // P5: with no faults, a lock that the background thread heartbeats stays held until it is released.

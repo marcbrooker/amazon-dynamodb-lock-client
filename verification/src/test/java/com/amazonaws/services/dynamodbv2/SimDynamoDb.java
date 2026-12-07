@@ -67,6 +67,27 @@ final class SimDynamoDb implements DynamoDbClient {
         final String sortKeyName; // null if none
         private final Map<String, Map<String, AttributeValue>> items = new TreeMap<>();
         long writes;
+        /* For each RVN that an applied heartbeat replaced, the RVN it wrote: each acquisition's chain of RVNs. */
+        private final Map<String, String> successor = new HashMap<>();
+        /* The item before the last applied write to each key (null if it was absent). */
+        private final Map<String, Map<String, AttributeValue>> before = new HashMap<>();
+
+        /** Whether {@code rvn} is {@code start} or a later RVN of the same acquisition (reached by heartbeats). */
+        boolean sameAcquisition(final String start, final String rvn) {
+            String r = start;
+            for (int i = 0; r != null && i < 100_000; i++) {
+                if (r.equals(rvn)) {
+                    return true;
+                }
+                r = this.successor.get(r);
+            }
+            return false;
+        }
+
+        /** The item as it was just before the last applied write to this key, or null. */
+        Map<String, AttributeValue> before(final String id) {
+            return this.before.get(id);
+        }
 
         Table(final String name, final String partitionKeyName, final String sortKeyName) {
             this.name = name;
@@ -496,6 +517,7 @@ final class SimDynamoDb implements DynamoDbClient {
             if (!ok) {
                 throw ccf();
             }
+            this.table.before.put(id, existing);
             this.table.items.put(id, new HashMap<>(request.item()));
             return PutItemResponse.builder().build();
         });
@@ -518,6 +540,10 @@ final class SimDynamoDb implements DynamoDbClient {
             if (!ok) {
                 throw ccf();
             }
+            this.table.before.put(id, existing);
+            if (request.updateExpression().startsWith("SET #ld") && existing != null) {
+                this.table.successor.put(existing.get("recordVersionNumber").s(), updated.get("recordVersionNumber").s());
+            }
             this.table.items.put(id, updated);
             return UpdateItemResponse.builder().build();
         });
@@ -539,6 +565,7 @@ final class SimDynamoDb implements DynamoDbClient {
             if (!ok) {
                 throw ccf();
             }
+            this.table.before.put(id, existing);
             this.table.items.remove(id);
             return DeleteItemResponse.builder().build();
         });

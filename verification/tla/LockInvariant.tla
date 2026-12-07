@@ -28,6 +28,7 @@ Adoptable(i) ==
     /\ req[i].state = "applied"
     /\ \/ req[i].out = "none"
        \/ req[i].out = "ccf" /\ rbWait[req[i].actor] = i
+       \/ req[i].out = "err" /\ req[i].kind = "hb" /\ hd[req[i].h].rvn = req[i].cond   \* a later heartbeat may adopt it
 HandleOps == {"hb", "rel", "del"}
 CondWrites == {"hb", "acqExp"}   \* writes whose condition names an RVN that they replace
 

@@ -1291,16 +1291,9 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
         }
 
         final LockItem lockItem = options.getLockItem();
-        if (lockItem.isExpired() || !lockItem.getOwnerName().equals(this.ownerName) || lockItem.isReleased()
-            || lockItem.isRelinquished()) {
-            this.removeLock(lockItem);
-            // The lock is abandoned: also stop its session monitor so it cannot fire later for an acquisition
-            // that this client no longer tracks. By this point the lease has lapsed, so a configured danger-zone
-            // callback (safe time < lease duration) has already had its chance to fire.
-            this.removeKillSessionMonitor(lockItem);
-            throw new LockNotGrantedException("Cannot send heartbeat because lock is not granted");
-        }
-
+        // Check and act only while holding the item: a heartbeat of this item may be in flight on another thread, and
+        // when it succeeds it makes the item live again. Dropping the item from `locks` outside the lock would leave
+        // it live but no longer heartbeated.
         synchronized (lockItem) {
             if (lockItem.isExpired() || !lockItem.getOwnerName().equals(this.ownerName) || lockItem.isReleased()
                 || lockItem.isRelinquished()) {
@@ -1360,13 +1353,34 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                 // one this item is counting on, other clients will wait only that shorter lease from when they see
                 // it, so the item must stop trusting the longer one now, before sending.
                 lockItem.shortenExpiryTo(lastUpdateOfLock + leaseDurationToEnsureInMilliseconds);
+                final Optional<ByteBuffer> newData = deleteData ? Optional.empty() : options.getData();
                 try {
                     this.dynamoDB.updateItem(updateItemRequest);
                 } catch (final ConditionalCheckFailedException conditionalCheckFailedException) {
-                    if (!this.writtenByThisRequest(lockItem.getPartitionKey(), lockItem.getSortKey(), recordVersionNumber)) {
+                    // If this read fails, its exception propagates and the lock stays tracked: the client cannot tell
+                    // whether it still holds the lock, and dropping it would stop heartbeats for a lock it may hold.
+                    final Optional<String> current = this.ownRecordVersionNumber(lockItem.getPartitionKey(), lockItem.getSortKey(),
+                        true);
+                    if (current.isPresent() && current.get().equals(recordVersionNumber)) {
+                        // An SDK retry of this heartbeat: an earlier attempt of it was applied.
+                    } else if (current.isPresent() && lockItem.adoptUnansweredHeartbeat(current.get())) {
+                        // An earlier heartbeat of this item was applied although its call failed, so this one's
+                        // condition named an RVN that no longer exists. The item now carries that heartbeat's RVN and
+                        // lease (counted from when it was sent); heartbeat again from there.
+                        logger.debug("An earlier heartbeat that failed was applied; adopting its record version number");
+                        this.sendHeartbeat(options);
+                        return;
+                    } else {
                         throw conditionalCheckFailedException;
                     }
+                } catch (final SdkException maybeApplied) {
+                    // The call failed, but an attempt may have been applied. Remember what it would have written, so
+                    // the next heartbeat's condition failure can be recognized as our own write, not another owner's.
+                    lockItem.addUnansweredHeartbeat(recordVersionNumber, lastUpdateOfLock, leaseDurationToEnsureInMilliseconds,
+                        deleteData || options.getData().isPresent(), newData.orElse(null));
+                    throw maybeApplied;
                 }
+                lockItem.clearUnansweredHeartbeats();
                 lockItem.updateRecordVersionNumber(recordVersionNumber, lastUpdateOfLock, leaseDurationToEnsureInMilliseconds);
                 if (deleteData) {
                     lockItem.updateData(null);
@@ -1466,6 +1480,31 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                     Thread.currentThread().interrupt();
                 }
             }
+        }
+    }
+
+    /*
+     * The record version number of the lock item, if the item exists, is not released and is owned by this client.
+     * Empty if not, or if the read fails.
+     */
+    private Optional<String> ownRecordVersionNumber(final String key, final Optional<String> sortKey, final boolean throwOnReadFailure) {
+        try {
+            final Map<String, AttributeValue> item = this.readFromDynamoDB(key, sortKey).item();
+            if (item == null || item.isEmpty() || item.containsKey(IS_RELEASED)) {
+                return Optional.empty();
+            }
+            final AttributeValue rvn = item.get(RECORD_VERSION_NUMBER);
+            final AttributeValue owner = item.get(OWNER_NAME);
+            if (rvn == null || owner == null || !this.ownerName.equals(owner.s())) {
+                return Optional.empty();
+            }
+            return Optional.of(rvn.s());
+        } catch (final RuntimeException e) {
+            if (throwOnReadFailure) {
+                throw e;
+            }
+            logger.debug("Could not read the lock back", e);
+            return Optional.empty();
         }
     }
 

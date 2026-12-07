@@ -113,6 +113,12 @@ Tick ==
 (* model uses the earliest time it could, which is the stronger check.     *)
 (* A read also answers a pending read-back (writtenByThisRequest).          *)
 
+\* For a heartbeat i whose condition failed: j is an earlier heartbeat of the same handle, answered "err", with the
+\* same condition (the handle's RVN when both were sent). The client remembers those and adopts one if the item holds it.
+EarlierHb(i, j) ==
+    /\ req[i].kind = "hb" /\ j \in Ids /\ j # i
+    /\ req[j].kind = "hb" /\ req[j].h = req[i].h /\ req[j].out = "err" /\ req[j].cond = req[i].cond
+
 Read(a) ==
     /\ busy[a] = NoId
     /\ LET c == ClientOf(a)
@@ -122,8 +128,8 @@ Read(a) ==
                      /\ obsL' = [obsL EXCEPT ![c][rec.rvn] = rec.lease]
                 ELSE UNCHANGED <<obsT, obsL>>
           /\ rbWait' = [rbWait EXCEPT ![a] = NoId]
-          /\ IF i # NoId /\ rec.ex /\ rec.rvn = i /\ ~rec.rel
-                THEN hd' = Adopt(i)    \* our write was applied after all
+          /\ IF i # NoId /\ rec.ex /\ ~rec.rel /\ (rec.rvn = i \/ EarlierHb(i, rec.rvn))
+                THEN hd' = Adopt(rec.rvn)    \* our write, or an earlier failed heartbeat, was applied after all
                 ELSE UNCHANGED hd
     /\ UNCHANGED <<now, rec, next, req, busy>>
 
