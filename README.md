@@ -175,6 +175,21 @@ the lease duration time has passed, the client will determine that the lock is s
 What this means is that, even if two different machines disagree about what time it is, they will still avoid
 clobbering each other's locks.
 
+This covers clocks that are *offset* from each other, not clocks that run at different *rates*. The holder
+measures its lease on its own clock, starting just before its last heartbeat, and a waiter measures the same
+lease on its own clock, starting when it sees that heartbeat. If the waiter's clock runs faster than the holder's
+by a fraction r, the waiter ends the lease up to about r times the lease duration early in real time (about 2r if
+the two clocks are off in opposite directions), and for that time both treat the lock as theirs. The lock client
+adds no margin for this. Healthy hosts keep clock rates within parts per million, but a paused or migrated VM,
+or a host whose time daemon corrects hard, can be off by much more for a while. If that matters for your use:
+
+- treat the lock as lost a margin before `isExpired()` says so, for example by acquiring with a session monitor
+  (`withSessionMonitor`) whose safe time leaves that margin, and stopping work when it fires; and
+- make the lease long compared with the work it protects, and the heartbeat period short compared with the lease.
+
+The same applies to pauses: a lease cannot protect work done after the holder stops (a long GC pause, for
+example) and resumes without checking `isExpired()` again. Protect such work with a fencing check of your own.
+
 ## Testing the DynamoDB Locking client
 To run all integration tests for the DynamoDB Lock client, issue the following Maven command:
 

@@ -22,8 +22,8 @@ Each file has:
 | [retried-write-reports-lost-lock.md](retried-write-reports-lost-lock.md) | P5, P7 | Medium | Fixed here |
 | [session-monitor-dies-on-release-race.md](session-monitor-dies-on-release-race.md) | P9, P10 | Low | Fixed here |
 | [update-acquire-keeps-old-data.md](update-acquire-keeps-old-data.md) | P12 | Low | Fixed here |
-| [readme-clock-skew-claim.md](readme-clock-skew-claim.md) | P1 (A2) | Medium (docs) | Open |
-| [release-returns-false-after-retried-delete.md](release-returns-false-after-retried-delete.md) | P3 | Low | Open |
+| [readme-clock-skew-claim.md](readme-clock-skew-claim.md) | P1 (A2) | Medium (docs) | Fixed here (README) |
+| [release-returns-false-after-retried-delete.md](release-returns-false-after-retried-delete.md) | P3 | Low | Fixed here |
 
 Severity: **High** means two holders at once (mutual exclusion broken).
 **Medium** means a held lock is lost or a promise in the docs is broken, with no

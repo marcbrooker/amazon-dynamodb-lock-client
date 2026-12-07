@@ -2,7 +2,7 @@
 
 **Severity:** Medium (documentation; users can rely on a guarantee that does not hold)
 **Property:** P1, under assumption A2
-**Status:** open; documentation fix proposed
+**Status:** fixed on this fork (README)
 
 ## What happens
 
@@ -38,3 +38,12 @@ lease long compared with the work they protect.
 A code option would be a configurable safety margin: the holder treats its lease
 as `lease × (1 − ρ)`, or waiters wait `lease × (1 + ρ)`. That changes timing for
 every user, so it is a question for upstream.
+
+## Fix
+
+The README's "How we handle clock skew" section now says that offsets are
+tolerated and rate differences are not, gives the size of the effect, and
+suggests a session monitor with a margin and a long lease. It also says that a
+lease cannot protect work done across a long pause, which needs a fencing check.
+The code-level margin is left for upstream to decide.
+
