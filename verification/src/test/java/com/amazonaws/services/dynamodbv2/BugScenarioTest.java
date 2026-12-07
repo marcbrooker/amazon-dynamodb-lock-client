@@ -1,5 +1,6 @@
 package com.amazonaws.services.dynamodbv2;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -184,6 +185,140 @@ class BugScenarioTest {
             }
             assertTrue(held.isExpired() || c0.hasLock("k", Optional.empty()),
                 "the item is live again but its client no longer tracks or heartbeats it");
+        });
+    }
+
+    /**
+     * bugs/late-acquire-replaces-newer-lock.md (Specular D-1): thread A's acquire is applied but answered late; thread B
+     * of the same client waits out A's lease and takes the lock; then A's answer arrives. B's handle must stay tracked.
+     */
+    @Test
+    void aLateAcquireAnswerDoesNotReplaceANewerAcquisition() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1);
+            h.connection(0).faults.slowResponse = 4 * SimHarness.LEASE;
+            h.connection(0).script(SimDynamoDb.Fault.NONE, SimDynamoDb.Fault.SLOW_RESPONSE); // A's read, A's put
+            final LockItem[] a = new LockItem[1];
+            final boolean[] aDone = {false};
+            h.world.startActor("A", () -> {
+                try {
+                    a[0] = acquire(c0, SimHarness.options("k").build());
+                } catch (final LockNotGrantedException expectedAfterTheFix) {
+                    // A's lock was taken before A heard it had it
+                }
+                aDone[0] = true;
+            });
+            h.sleep(50); // A's put is applied
+            final LockItem b = acquire(c0, SimHarness.options("k").withAdditionalTimeToWaitForLock(2 * SimHarness.LEASE).build());
+            while (!aDone[0]) {
+                h.sleep(10);
+            }
+            assertFalse(b.isExpired());
+            assertTrue(SimInternals.heldLock(c0, b.getUniqueIdentifier()) == b,
+                "A's late answer replaced B's live lock in the client: B is no longer heartbeated");
+            assertTrue(a[0] == null || a[0].isExpired(), "A's handle is live although B holds the lock");
+        });
+    }
+
+    /** bugs/besteffort-release-throws.md (Specular D-15): bestEffort ignores service errors too, as documented. */
+    @Test
+    void aBestEffortReleaseIgnoresServiceErrors() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1);
+            for (final SimDynamoDb.Fault f : new SimDynamoDb.Fault[] {SimDynamoDb.Fault.THROTTLE, SimDynamoDb.Fault.E500_BEFORE,
+                SimDynamoDb.Fault.E503}) {
+                final LockItem held = acquire(c0, SimHarness.options("k").build());
+                h.connection(0).script(f);
+                assertTrue(c0.releaseLock(ReleaseLockOptions.builder(held).withBestEffort(true).build()),
+                    "a bestEffort release threw on " + f);
+                h.sleep(2 * SimHarness.LEASE); // let the unreleased lock expire
+            }
+        });
+    }
+
+    /** bugs/close-races.md (Specular D-6): an acquire that finishes during close() must not leave a held lock. */
+    @Test
+    void anAcquireThatFinishesDuringCloseDoesNotLeaveAHeldLock() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1);
+            h.connection(0).faults.slowResponse = 300;
+            h.connection(0).script(SimDynamoDb.Fault.NONE, SimDynamoDb.Fault.SLOW_RESPONSE); // the read, then a slow put
+            final LockItem[] got = new LockItem[1];
+            final boolean[] done = {false};
+            h.world.startActor("acquirer", () -> {
+                try {
+                    got[0] = acquire(c0, SimHarness.options("k").build());
+                } catch (final LockNotGrantedException expectedAfterTheFix) {
+                    // the client was closed
+                }
+                done[0] = true;
+            });
+            h.sleep(100); // the put is applied; its answer has not come
+            try {
+                c0.close();
+            } catch (final java.io.IOException e) {
+                throw new AssertionError(e);
+            }
+            while (!done[0]) {
+                h.sleep(5);
+            }
+            assertTrue(got[0] == null || got[0].isExpired(),
+                "a lock acquired during close() is live, but nothing heartbeats it");
+            assertFalse(c0.hasLock("k", Optional.empty()));
+        });
+    }
+
+    /** bugs/close-races.md (Specular D-7): close() must stop session monitors even if a release fails. */
+    @Test
+    void closeStopsSessionMonitorsWhenAReleaseFails() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1, false);
+            acquire(c0, SimHarness.options("k").withSessionMonitor(SimHarness.LEASE / 2, Optional.of(() -> { })).build());
+            assertEquals(1, SimInternals.monitorCount(c0));
+            h.connection(0).script(SimDynamoDb.Fault.DROP_REQUEST); // the release fails
+            try {
+                c0.close();
+            } catch (final java.io.IOException e) {
+                throw new AssertionError(e);
+            }
+            assertEquals(0, SimInternals.monitorCount(c0), "a session monitor still runs after close()");
+        });
+    }
+
+    /** bugs/close-races.md (Specular D-8): close() must not return while the heartbeat thread still runs. */
+    @Test
+    void closeWaitsForTheHeartbeatThreadEvenIfInterrupted() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1);
+            acquire(c0, SimHarness.options("k").build());
+            h.connection(0).faults.slowResponse = 300;
+            h.sleep(SimHarness.PERIOD - 10);
+            h.connection(0).script(SimDynamoDb.Fault.SLOW_RESPONSE, SimDynamoDb.Fault.SLOW_RESPONSE); // heartbeat, release
+            final Thread closer = h.world.startActor("closer", () -> {
+                try {
+                    c0.close();
+                } catch (final java.io.IOException e) {
+                    throw new AssertionError(e);
+                }
+                assertFalse(SimInternals.heartbeatThreadAlive(c0), "close() returned while the heartbeat thread runs");
+            });
+            h.sleep(400); // the release answered; close() now waits for the heartbeat thread's slow heartbeat
+            closer.interrupt();
+            h.sleep(SimHarness.LEASE);
+        });
+    }
+
+    /** bugs/getlock-view-looks-held.md (Specular D-11): a getLock view must not look held when the clock is small. */
+    @Test
+    void aGetLockViewIsExpiredEvenWithASmallClock() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1);
+            final AmazonDynamoDBLockClient c1 = h.clientWithClockOffset(1, 0);
+            acquire(c0, SimHarness.options("k").build());
+            final Optional<LockItem> view = c1.getLock("k", Optional.empty());
+            assertTrue(view.isPresent());
+            // c1's clock reads near 0, as System.nanoTime() may (its origin is arbitrary).
+            assertTrue(view.get().isExpired(), "a view of another client's lock reports isExpired() == false");
         });
     }
 

@@ -54,13 +54,20 @@ final class LockSim {
         double crashChance = 0.0;
         /** All clients use one owner name, as when users set it to a shared hostname. Breaks A3 on purpose. */
         boolean sharedOwnerName = false;
+        /** Index of a client that some thread closes during the run, or -1. */
+        int closeClient = -1;
+        /** maxLockObservationCacheSize, or 0 for the default. */
+        int observationCache = 0;
+        /** Clock offsets near zero, as System.nanoTime() can be (its origin is arbitrary). */
+        boolean smallClockOffsets = false;
 
         @Override
         public String toString() {
             return "mode=" + mode + " clients=" + clients + " actorsPerClient=" + actorsPerClient + " keys=" + keys + " sortKey="
                 + sortKey + " backgroundHeartbeat=" + backgroundHeartbeat + " lease=" + lease + " period=" + heartbeatPeriod
                 + " duration=" + duration + " drift=" + drift + " staleHandles=" + staleHandles + " sessionMonitors="
-                + sessionMonitors + " crashChance=" + crashChance + " sharedOwnerName=" + sharedOwnerName;
+                + sessionMonitors + " crashChance=" + crashChance + " sharedOwnerName=" + sharedOwnerName + " closeClient=" + closeClient
+                + " observationCache=" + observationCache + " smallClockOffsets=" + smallClockOffsets;
         }
     }
 
@@ -129,6 +136,11 @@ final class LockSim {
     private final List<SimDynamoDb> connections = new ArrayList<>();
     private final List<SimClock> clocks = new ArrayList<>();
     private final boolean[] crashed;
+    /* close() was called on the client (closing) or has returned (closed). */
+    private final boolean[] closing;
+    private final boolean[] closed;
+    /* Acquires in progress per client: an acquire that lands during close() cleans up after itself, before it returns. */
+    private final int[] acquiring;
     private final List<Held> held = new ArrayList<>();
     private final Map<LockItem, Held> byItem = new IdentityHashMap<>();
     private final Stats stats = new Stats();
@@ -141,6 +153,9 @@ final class LockSim {
         this.config = config;
         this.table = new SimDynamoDb.Table(TABLE, PK, config.sortKey ? SK : null);
         this.crashed = new boolean[config.clients];
+        this.closed = new boolean[config.clients];
+        this.closing = new boolean[config.clients];
+        this.acquiring = new int[config.clients];
         this.trace = System.getProperty("sim.tlaTraceDir") != null && config.mode != Mode.DRIFT ? new SimTrace(world) : null;
     }
 
@@ -162,6 +177,14 @@ final class LockSim {
         c.drift = mode == Mode.DRIFT ? 0.05 + 0.15 * w.random.nextDouble() : 0.0;
         // Drift matters only once a holder stops heartbeating while its own clock says it still holds the lock.
         c.crashChance = mode == Mode.LOSSY ? 0.03 : mode == Mode.DRIFT ? 0.1 : 0.0;
+        // Later draws so earlier ones (and old seeds' configurations) are unchanged.
+        c.actorsPerClient = w.chance(0.3) ? 3 : c.actorsPerClient;
+        c.closeClient = mode != Mode.DRIFT && w.chance(0.3) ? (int) w.between(0, c.clients - 1) : -1;
+        if (mode != Mode.DRIFT && w.chance(0.25)) {
+            c.observationCache = (int) w.between(1, 2);
+            c.keys = (int) w.between(2, 4);
+        }
+        c.smallClockOffsets = mode != Mode.DRIFT && w.chance(0.2);
         if (mode == Mode.DRIFT) {
             // Aim at the failure: one key, holders that stop heartbeating, waiters that keep trying.
             c.keys = 1;
@@ -220,7 +243,9 @@ final class LockSim {
             final int idx = i;
             final SimDynamoDb conn = new SimDynamoDb(this.world, this.table, "c" + i, faultsFor());
             final double rate = 1.0 + (this.config.drift == 0 ? 0 : (this.world.random.nextDouble() * 2 - 1) * this.config.drift);
-            final SimClock clock = new SimClock(this.world, this.world.between(0, 1_000_000_000L), rate);
+            final long offset = this.config.smallClockOffsets ? this.world.between(-2 * this.config.lease, 2 * this.config.lease)
+                : this.world.between(0, 1_000_000_000L);
+            final SimClock clock = new SimClock(this.world, offset, rate);
             final AmazonDynamoDBLockClientOptions.AmazonDynamoDBLockClientOptionsBuilder b =
                 new AmazonDynamoDBLockClientOptions.AmazonDynamoDBLockClientOptionsBuilder(conn, TABLE,
                     this.config.sharedOwnerName ? "shared-owner" : "owner-c" + i,
@@ -235,6 +260,9 @@ final class LockSim {
             if (this.config.sortKey) {
                 b.withSortKeyName(SK);
             }
+            if (this.config.observationCache > 0) {
+                b.withMaxLockObservationCacheSize(this.config.observationCache);
+            }
             conn.trace = this.trace;
             this.connections.add(conn);
             this.clocks.add(clock);
@@ -247,6 +275,26 @@ final class LockSim {
                 this.world.startActor("c" + i + "a" + a, () -> actor(idx));
             }
         }
+        if (this.config.closeClient >= 0) {
+            final int c = this.config.closeClient;
+            final long at = this.world.between(this.config.lease, Math.max(this.config.lease + 1, this.config.duration - this.config.lease));
+            this.world.startActor("closer", () -> closeClient(c, at));
+        }
+    }
+
+    /* Closes client c at time `at`, while its other threads keep working, then checks what close() promises. */
+    private void closeClient(final int c, final long at) {
+        sleep(Math.max(0, at - this.world.now()));
+        this.closing[c] = true;
+        this.world.trace("close c" + c);
+        try {
+            this.clients.get(c).close();
+        } catch (final java.io.IOException | RuntimeException e) {
+            this.world.fail(new AssertionError("close() threw", e));
+        }
+        this.closed[c] = true;
+        this.world.trace("closed c" + c);
+        check();
     }
 
     private String keyName(final int k) {
@@ -274,10 +322,14 @@ final class LockSim {
     private void actor(final int c) {
         final AmazonDynamoDBLockClient client = this.clients.get(c);
         final List<LockItem> stale = new ArrayList<>();
-        while (this.world.now() < this.config.duration && !this.crashed[c]) {
+        while (this.world.now() < this.config.duration && !this.crashed[c] && !this.closed[c]) {
             sleep(this.world.between(0, this.config.lease / 2));
-            if (this.crashed[c]) {
+            if (this.crashed[c] || this.closed[c]) {
                 break;
+            }
+            if (this.world.chance(0.05)) {
+                peek(c, client, keyName((int) this.world.between(0, this.config.keys - 1)));
+                continue;
             }
             if (this.config.crashChance > 0 && this.world.chance(this.config.crashChance)) {
                 crash(c);
@@ -362,7 +414,13 @@ final class LockSim {
         try {
             this.world.trace("acquire " + pk + " skip=" + options.shouldSkipBlockingWait() + " reentrant=" + options.getReentrant()
                 + " update=" + options.getUpdateExistingLockRecord() + " delete=" + options.getDeleteLockOnRelease());
-            final LockItem item = client.acquireLock(options);
+            final LockItem item;
+            this.acquiring[c]++;
+            try {
+                item = client.acquireLock(options);
+            } finally {
+                this.acquiring[c]--;
+            }
             traceHandle(c, item);
             final Held existing = this.byItem.get(item);
             if (expectedReentrant != null && item != expectedReentrant) {
@@ -472,6 +530,25 @@ final class LockSim {
         }
     }
 
+    /*
+     * P17: getLock on a lock this client does not hold returns a view, which must not look held: the getLock Javadoc
+     * tells callers to check isExpired() to see whether they have the lock.
+     */
+    private void peek(final int c, final AmazonDynamoDBLockClient client, final String pk) {
+        try {
+            final Optional<LockItem> view = client.getLock(pk, sortKey());
+            final LockItem tracked = SimInternals.heldLock(client, LockItem.uniqueIdentifier(pk, sortKey()));
+            if (view.isPresent() && view.get() != tracked && !view.get().isExpired()) {
+                this.world.fail(new AssertionError("P17: getLock(" + pk + ") on c" + c + " returned a view of a lock it does not"
+                    + " hold that reports isExpired() == false"));
+            }
+        } catch (final RuntimeException e) {
+            if (!expectedException(e)) {
+                this.world.fail(new AssertionError("getLock threw an unexpected exception", e));
+            }
+        }
+    }
+
     /* Logs what the caller now holds, for trace validation: the model must agree on RVN, lease start and lease. */
     private void traceHandle(final int c, final LockItem item) {
         if (this.trace != null) {
@@ -569,6 +646,8 @@ final class LockSim {
             o.withData(ByteBuffer.wrap(releaseData.getBytes(StandardCharsets.UTF_8)));
         }
         final String rvn = item.getRecordVersionNumber();
+        final String id = this.table.id(key(item.getPartitionKey()));
+        final int writesBefore = this.table.writers(id).size();
         if (h != null) {
             h.releaseCalled = true;
         }
@@ -606,8 +685,10 @@ final class LockSim {
                     // bugs/release-returns-false-after-retried-delete.md. Since the fix, false after an applied attempt
                     // happens only if another client wrote the lock between that attempt and the retry: the client
                     // cannot tell that from "someone else had it first". If nobody else wrote it, false is a bug.
-                    final Map<String, AttributeValue> now = this.table.get(this.table.id(key(item.getPartitionKey())));
-                    if (now == null || rvn.equals(now.get("recordVersionNumber").s())) {
+                    final java.util.List<String> during = this.table.writers(id).subList(writesBefore, this.table.writers(id).size());
+                    final String me = Thread.currentThread().getName();
+                    final boolean othersWrote = during.stream().anyMatch(w -> !w.equals(me));
+                    if (!othersWrote) {
                         this.stats.releaseFalseButApplied++;
                         this.world.fail(new AssertionError("P3: releaseLock returned false but its own write took effect: " + h));
                     } else {
@@ -621,6 +702,10 @@ final class LockSim {
             }
             this.stats.releaseThrew++;
             this.world.trace("release " + h + " threw " + e.getClass().getSimpleName());
+            if (bestEffort) {
+                // ReleaseLockOptions.withBestEffort: "any exception when calling DynamoDB will be ignored".
+                this.world.fail(new AssertionError("P16: a bestEffort release threw " + e, e));
+            }
         }
         if (this.world.chance(0.2)) {
             // P4: once release was called, the handle cannot be kept alive with ensure.
@@ -644,7 +729,9 @@ final class LockSim {
                     h.releaseCalled = true;
                 }
                 this.world.trace("stale release " + h);
-                final boolean ok = client.releaseLock(item);
+                final boolean ok = this.world.chance(0.5) ? client.releaseLock(item)
+                    : client.releaseLock(ReleaseLockOptions.builder(item).withDeleteLock(false)
+                        .withData(ByteBuffer.wrap(("rel2-" + c + "@" + this.world.now()).getBytes(StandardCharsets.UTF_8))).build());
                 this.world.trace("stale release -> " + ok);
                 if (h != null) {
                     h.releaseCalled = true;
@@ -707,11 +794,37 @@ final class LockSim {
                 }
             }
         }
+        // P18: after close() returns, the client holds and heartbeats nothing, and its threads have stopped.
+        for (int c = 0; c < this.clients.size(); c++) {
+            if (!this.closed[c] || this.acquiring[c] > 0) {
+                continue;
+            }
+            final AmazonDynamoDBLockClient client = this.clients.get(c);
+            String broken = null;
+            if (SimInternals.lockCount(client) != 0) {
+                broken = SimInternals.lockCount(client) + " locks still tracked: " + SimInternals.lockIds(client);
+            } else if (SimInternals.monitorCount(client) != 0) {
+                broken = SimInternals.monitorCount(client) + " session monitors still registered";
+            } else if (SimInternals.heartbeatThreadAlive(client)) {
+                broken = "the heartbeat thread is still running";
+            } else {
+                for (final Held h : this.held) {
+                    if (h.client == c && !h.item.isExpired()) {
+                        broken = "a handle is still live: " + h;
+                        break;
+                    }
+                }
+            }
+            if (broken != null) {
+                this.world.fail(new AssertionError("P18: after close() of c" + c + ", " + broken));
+                return;
+            }
+        }
         // P15: a live handle whose acquisition still owns the lock in the table is the one the client tracks (and
         // so heartbeats). Otherwise the client has silently stopped keeping a lock it holds.
         for (final Held h : this.held) {
-            if (h.releaseCalled || this.crashed[h.client] || h.item.isExpired()) {
-                continue;
+            if (h.releaseCalled || this.crashed[h.client] || this.closing[h.client] || h.item.isExpired()) {
+                continue; // close() releases a closing client's locks itself (P18 checks the result)
             }
             final Map<String, AttributeValue> rec = this.table.get(this.table.id(key(h.item.getPartitionKey())));
             if (rec == null || rec.containsKey("isReleased")
@@ -728,7 +841,7 @@ final class LockSim {
         // P5: with no faults, a lock that the background thread heartbeats stays held until it is released.
         if (this.config.mode == Mode.CALM && this.config.backgroundHeartbeat) {
             for (final Held h : this.held) {
-                if (!h.releaseCalled && !this.crashed[h.client] && h.item.isExpired()) {
+                if (!h.releaseCalled && !this.crashed[h.client] && !this.closing[h.client] && h.item.isExpired()) {
                     this.world.fail(new AssertionError("P5: a heartbeated lock expired before release, with no faults: " + h));
                     return;
                 }

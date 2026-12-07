@@ -27,6 +27,15 @@ final class SimHarness {
     }
 
     AmazonDynamoDBLockClient client(final int maxAttempts, final boolean backgroundHeartbeat) {
+        return client(maxAttempts, backgroundHeartbeat, 1_000_000L * (this.clients.size() + 1));
+    }
+
+    /** A client whose clock starts at {@code offset} ms. */
+    AmazonDynamoDBLockClient clientWithClockOffset(final int maxAttempts, final long offset) {
+        return client(maxAttempts, true, offset);
+    }
+
+    AmazonDynamoDBLockClient client(final int maxAttempts, final boolean backgroundHeartbeat, final long clockOffset) {
         final int i = this.clients.size();
         final SimDynamoDb.Faults f = SimDynamoDb.Faults.calm();
         f.maxAttempts = maxAttempts;
@@ -43,7 +52,7 @@ final class SimHarness {
                 .withHeartbeatPeriod(PERIOD)
                 .withTimeUnit(TimeUnit.MILLISECONDS)
                 .withCreateHeartbeatBackgroundThread(backgroundHeartbeat)
-                .withClock(new SimClock(this.world, 1_000_000L * (i + 1), 1.0))
+                .withClock(new SimClock(this.world, clockOffset, 1.0))
                 .withRecordVersionNumberGenerator(() -> "c" + i + "-" + (this.rvn++))
                 .build());
         this.connections.add(conn);

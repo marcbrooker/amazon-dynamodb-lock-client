@@ -84,6 +84,14 @@ final class SimDynamoDb implements DynamoDbClient {
             return false;
         }
 
+        /* For each key, the names of the threads whose writes were applied, in order. */
+        private final Map<String, java.util.List<String>> writers = new HashMap<>();
+
+        /** The applied writes to this key so far, by connection name. */
+        java.util.List<String> writers(final String id) {
+            return this.writers.computeIfAbsent(id, k -> new java.util.ArrayList<>());
+        }
+
         /** The item as it was just before the last applied write to this key, or null. */
         Map<String, AttributeValue> before(final String id) {
             return this.before.get(id);
@@ -518,6 +526,7 @@ final class SimDynamoDb implements DynamoDbClient {
                 throw ccf();
             }
             this.table.before.put(id, existing);
+            this.table.writers(id).add(Thread.currentThread().getName());
             this.table.items.put(id, new HashMap<>(request.item()));
             return PutItemResponse.builder().build();
         });
@@ -541,6 +550,7 @@ final class SimDynamoDb implements DynamoDbClient {
                 throw ccf();
             }
             this.table.before.put(id, existing);
+            this.table.writers(id).add(Thread.currentThread().getName());
             if (request.updateExpression().startsWith("SET #ld") && existing != null) {
                 this.table.successor.put(existing.get("recordVersionNumber").s(), updated.get("recordVersionNumber").s());
             }
@@ -566,6 +576,7 @@ final class SimDynamoDb implements DynamoDbClient {
                 throw ccf();
             }
             this.table.before.put(id, existing);
+            this.table.writers(id).add(Thread.currentThread().getName());
             this.table.items.remove(id);
             return DeleteItemResponse.builder().build();
         });

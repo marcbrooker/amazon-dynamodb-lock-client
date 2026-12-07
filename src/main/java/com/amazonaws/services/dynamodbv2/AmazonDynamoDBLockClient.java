@@ -453,6 +453,9 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
     public LockItem acquireLock(final AcquireLockOptions options) throws LockNotGrantedException, InterruptedException {
         Objects.requireNonNull(options, "Cannot acquire lock when options is null");
         Objects.requireNonNull(options.getPartitionKey(), "Cannot acquire lock when key is null");
+        if (this.shuttingDown) {
+            throw new LockNotGrantedException("The lock client is closed");
+        }
 
         final String key = options.getPartitionKey();
         final Optional<String> sortKey = options.getSortKey();
@@ -610,7 +613,7 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                     logger.warn("Could not acquire lock because of a client side failure in talking to DDB", sdkClientException);
                 }
             } catch (final LockNotGrantedException x) {
-                if (this.clock.millisecondTime() - currentTimeMillis > millisecondsToWait) {
+                if (this.shuttingDown || this.clock.millisecondTime() - currentTimeMillis > millisecondsToWait) {
                     logger.debug("This client waited more than millisecondsToWait=" + millisecondsToWait
                         + " ms since the beginning of this acquire call.", x);
                     throw x;
@@ -784,10 +787,18 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
         final LockItem lockItem =
                 new LockItem(this, key, sortKey, newLockData, deleteLockOnRelease, this.ownerName, this.leaseDurationInMilliseconds, lastUpdatedTime,
                         recordVersionNumber, !IS_RELEASED_INDICATOR, sessionMonitor, options.getAdditionalAttributes());
+        if (this.shuttingDown) {
+            return this.unlessClosed(lockItem);
+        }
+        if (lockItem.isExpired()) {
+            // The answer came after the lease this acquire started had already run out, so another client, or
+            // another thread of this one, may hold the lock now. Do not install it over a newer acquisition.
+            throw new LockNotGrantedException("The lock's lease ran out before the acquire's answer arrived");
+        }
         this.locks.put(lockItem.getUniqueIdentifier(), lockItem);
         this.notMyLocks.remove(lockItem.getUniqueIdentifier());
         this.tryAddSessionMonitor(lockItem.getUniqueIdentifier(), lockItem);
-        return lockItem;
+        return this.unlessClosed(lockItem);
     }
 
     /**
@@ -860,10 +871,18 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
         final LockItem lockItem =
             new LockItem(this, key, sortKey, newLockData, deleteLockOnRelease, this.ownerName, this.leaseDurationInMilliseconds, lastUpdatedTime,
                 recordVersionNumber, false, sessionMonitor, options.getAdditionalAttributes());
+        if (this.shuttingDown) {
+            return this.unlessClosed(lockItem);
+        }
+        if (lockItem.isExpired()) {
+            // The answer came after the lease this acquire started had already run out, so another client, or
+            // another thread of this one, may hold the lock now. Do not install it over a newer acquisition.
+            throw new LockNotGrantedException("The lock's lease ran out before the acquire's answer arrived");
+        }
         this.locks.put(lockItem.getUniqueIdentifier(), lockItem);
         this.notMyLocks.remove(lockItem.getUniqueIdentifier());
         this.tryAddSessionMonitor(lockItem.getUniqueIdentifier(), lockItem);
-        return lockItem;
+        return this.unlessClosed(lockItem);
     }
 
     /*
@@ -1045,11 +1064,13 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
             } catch (final ConditionalCheckFailedException conditionalCheckFailedException) {
                 logger.debug("Someone else acquired the lock before you asked to release it", conditionalCheckFailedException);
                 return false;
-            } catch (final SdkClientException sdkClientException) {
+            } catch (final SdkException sdkException) {
+                // ReleaseLockOptions.withBestEffort: "any exception when calling DynamoDB will be ignored". That
+                // includes service errors (HTTP 500, throttling), not only client-side ones.
                 if (bestEffort) {
-                    logger.warn("Ignore SdkClientException and continue to clean up", sdkClientException);
+                    logger.warn("Ignore " + sdkException.getClass().getSimpleName() + " and continue to clean up", sdkException);
                 } else {
-                    throw sdkClientException;
+                    throw sdkException;
                 }
             }
 
@@ -1082,6 +1103,25 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
      * best-effort here: a failure to release one lock (for example, because of a network error) must not prevent the
      * remaining locks from being released.
      */
+    /*
+     * An acquire that finishes while close() runs: close() may already have released what it found in `locks`, and
+     * its heartbeat thread is stopping, so nothing would keep this lock. close() sets shuttingDown before it copies
+     * `locks`, and this runs after the put, so each such lock is released by one of them (or both; the second
+     * release then fails its condition, which is harmless).
+     */
+    private LockItem unlessClosed(final LockItem lockItem) {
+        if (!this.shuttingDown) {
+            return lockItem;
+        }
+        try {
+            this.releaseLock(ReleaseLockOptions.builder(lockItem).withDeleteLock(lockItem.getDeleteLockItemOnClose())
+                .withBestEffort(true).build());
+        } catch (final RuntimeException e) {
+            logger.warn("Could not release a lock acquired while the client was closing; it will expire", e);
+        }
+        throw new LockNotGrantedException("The lock client was closed while the lock was being acquired");
+    }
+
     private void releaseAllLocks() {
         for (final LockItem lockItem : new ArrayList<>(this.locks.values())) {
             try {
@@ -1121,6 +1161,9 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                  * the caller has not acquired the lock)
                  */
                 lockItem.get().updateRecordVersionNumber("", 0, lockItem.get().getLeaseDuration());
+                // A lookup time of 0 does not make the view expired: the clock's origin is arbitrary, so it may read
+                // less than the lease. The view is not held, so it must always report expired.
+                lockItem.get().relinquish();
             }
         }
 
@@ -1359,8 +1402,15 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                 } catch (final ConditionalCheckFailedException conditionalCheckFailedException) {
                     // If this read fails, its exception propagates and the lock stays tracked: the client cannot tell
                     // whether it still holds the lock, and dropping it would stop heartbeats for a lock it may hold.
-                    final Optional<String> current = this.ownRecordVersionNumber(lockItem.getPartitionKey(), lockItem.getSortKey(),
-                        true);
+                    final Optional<String> current;
+                    try {
+                        current = this.ownRecordVersionNumber(lockItem.getPartitionKey(), lockItem.getSortKey(), true);
+                    } catch (final SdkException readFailed) {
+                        // This heartbeat may have been applied (by an attempt the SDK then retried); remember it.
+                        lockItem.addUnansweredHeartbeat(recordVersionNumber, lastUpdateOfLock, leaseDurationToEnsureInMilliseconds,
+                            deleteData || options.getData().isPresent(), newData.orElse(null));
+                        throw readFailed;
+                    }
                     if (current.isPresent() && current.get().equals(recordVersionNumber)) {
                         // An SDK retry of this heartbeat: an earlier attempt of it was applied.
                     } else if (current.isPresent() && lockItem.adoptUnansweredHeartbeat(current.get())) {
@@ -1465,18 +1515,30 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
      */
     @Override
     public void close() throws IOException {
+        // Refuse new acquires first, so that every lock is either found below or released by its own acquire.
+        this.shuttingDown = true;
         try {
             // release the locks before interrupting the heartbeat thread to avoid partially updated/stale locks
             this.releaseAllLocks();
         } finally {
+            // A release that failed keeps its session monitor (releaseLock does that on purpose for callers that
+            // retry). The client is going away, so stop every monitor that is left.
+            for (final String name : new ArrayList<>(this.sessionMonitors.keySet())) {
+                this.removeKillSessionMonitor(name);
+            }
             // always stop the heartbeat thread, even if releasing a lock failed unexpectedly
             if (this.backgroundThread.isPresent()) {
-                this.shuttingDown = true;
                 this.backgroundThread.get().interrupt();
-                try {
-                    this.backgroundThread.get().join();
-                } catch (final InterruptedException e) {
-                    logger.warn("Caught InterruptedException waiting for background thread to exit, interrupting current thread");
+                // Wait for it even if this thread is interrupted, so that no heartbeat is sent after close() returns.
+                boolean interrupted = false;
+                while (this.backgroundThread.get().isAlive()) {
+                    try {
+                        this.backgroundThread.get().join();
+                    } catch (final InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+                if (interrupted) {
                     Thread.currentThread().interrupt();
                 }
             }
