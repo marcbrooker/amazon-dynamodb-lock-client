@@ -1,6 +1,6 @@
 ------------------------- MODULE MCLockProtocol --------------------------
 (* Model-checking instance: two clients, three threads (c1 has two). *)
-EXTENDS LockProtocol
+EXTENDS LockInvariant
 
 MCClientOf(a) == IF a = "a1" \/ a = "a2" THEN "c1" ELSE "c2"
 

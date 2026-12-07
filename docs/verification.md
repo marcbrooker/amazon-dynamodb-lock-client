@@ -11,13 +11,17 @@ each, ready to offer upstream.
 | Contract | `FakeContractTest` | The fake table gives the same answers as DynamoDB Local |
 | Concurrency | `verification/src/fray/.../LockClientFrayTest` | Real threads under [Fray](https://github.com/cmu-pasta/fray)'s controlled scheduler |
 | Mutation | `scripts/sim_mutants.py`, PIT | The checks above notice when the client is broken |
+| Model checking | `verification/tla/LockProtocol.tla`, TLC | The protocol keeps P1 in every behavior of a small model |
+| Trace validation | `LockTrace.tla`, `TraceValidationTest` | Every simulation run is a behavior of the TLA+ model |
+| Proof | `LockInvariant.tla`, `LockProof.tla`, TLAPS | P1 for all sizes (in progress) |
 
 ## Running
 
 ```bash
 scripts/check.sh --quick   # unit tests + simulation + scenarios, ~2 min
-scripts/check.sh --full    # + integration and contract tests (Docker), Fray, sim mutants, ~20 min
-scripts/check.sh --all     # + PIT, ~40 min
+scripts/check.sh --full    # + integration and contract tests (Docker), Fray, sim mutants,
+                           #   TLC, model mutants, trace validation, TLAPS, ~35 min
+scripts/check.sh --all     # + PIT, ~55 min
 ```
 
 The original build (`pom.xml`, JUnit 4 and PowerMock) needs JDK 11; PowerMock
@@ -121,6 +125,86 @@ The survivors:
 The hand mutants are the stronger check for safety: every one of them breaks
 P1 to P13 in a way a user would notice, and all 20 are caught.
 
+## The TLA+ model
+
+`verification/tla/LockProtocol.tla` models one lock as the client implements it.
+The item is linearizable; clocks run at one rate (A2), so one global `now`
+stands for every clock. An actor is a thread making one call at a time. Each
+call is a request with a fresh id, and a write's id is the RVN it writes. A
+request is applied at most once, at any time after it is sent (even after it
+was answered), or never; its answer can be `ok` (only if applied), `err`, or
+`ccf` (a failed condition, or an SDK retry of an applied write). After a `ccf`
+the client may read the item back, as `writtenByThisRequest` does. A handle is
+live while not relinquished and `now - lookup <= lease`. Owner names are left
+out: every condition that checks the owner also checks the unique RVN.
+
+The invariant is `MutualExclusion` (P1). `HeartbeatShrink` is a constant so the
+model can describe the client before and after the fix it led to.
+
+| Run | Config | Result |
+|---|---|---|
+| Client before the fix | `Small.cfg` (2 threads, 3 ids, time 0 to 3, leases 1 and 2) | P1 violated in 13 steps: [shorter-heartbeat-lease-overlap](../bugs/shorter-heartbeat-lease-overlap.md) |
+| Client after the fix | `SmallFixed.cfg` | no error, 51 million states, about 7 minutes |
+| Inductive invariant | `SmallInv.cfg` | `Inv` holds in all 51 million states, about 10 minutes |
+| Larger model | `MCLockProtocol.cfg` (3 threads, 5 ids, time 0 to 6) | too big for exhaustive search (stopped after 25 minutes and 110 million states) |
+
+`scripts/tla_mutants.py` applies 11 mistakes to the model (leases that start at
+the reply, conditions without the RVN or released check, a waiter that steals at
+exactly one lease, a release that does not relinquish, an `ok` for a lost write,
+no heartbeat shrink, ...). TLC must find a P1 violation for each; all 11 are
+caught, in 10 to 13 steps.
+
+## Trace validation
+
+The model and the code are kept together by checking real runs against the
+model. With `-Dsim.tlaTraceDir`, the simulation logs every step in the model's
+terms (`SimTrace`): reads at the attempt whose answer reached the client, sends
+with their kind, condition and lease, the first attempt that reached the table
+and whether its condition held, lost requests, answers, and every handle the
+caller holds with its lease start and lease in global time.
+
+`LockTrace.tla` replays a log through `LockProtocol`'s own actions. A log is
+accepted only if every line is a step the model allows from the model's state,
+and every `handle` line matches a live handle in the model exactly.
+`TraceValidationTest` runs 20 calm and 20 lossy seeds and requires TLC to accept
+all logs: 56 logs and about 26,000 lines, in about 2 minutes. A rejected log
+reports the first line the model cannot take.
+
+This catches the code drifting from the model: with the
+`heartbeat-lease-starts-after-write` mutant in the client, TLC rejects the logs
+at the first heartbeat (line 72 of 488) because the client's lease start no
+longer matches the model's. It also catches the model drifting from the code: a
+change to `LockProtocol.tla` that the client does not follow fails the same logs.
+
+The model is more permissive than the code in two places, which keeps validation
+sound (the model allows what the code does) but means validation does not check
+them: a waiter's timer starts at the read's linearization, not its answer; and
+any earlier observation of an RVN counts, not only the one in the current call.
+
+## The proof
+
+`LockInvariant.tla` states an inductive invariant `Inv`: 14 conjuncts, from
+type facts to "a live handle owns the held item". In words: the owner of the
+held item expires no later than send time plus lease of the write that made the
+item's RVN; a waiter reads an RVN no earlier than it was sent and steals only
+after more than its lease; a write that may still be adopted is still the item's
+RVN, or has expired, or its handle is relinquished; and the item never returns
+to a replaced RVN, so a request conditioned on an old RVN never applies. TLC
+confirms `Inv` holds in every reachable state of the small model.
+
+`LockProof.tla` is the TLAPS proof that `Inv` is inductive and implies
+`MutualExclusion`, for any number of clients, threads, requests and leases.
+**It is not finished.** Checked so far (125 obligations): the theorem's
+structure, the initial state, stuttering, `Tick`, `SkipReadBack`, and the step
+from `Inv` to P1. The other nine action lemmas are `OMITTED`. The SMT backend
+times out on them as written, even on `Lose`, because of the size of the
+record-valued state; each needs hand-written frame steps and per-conjunct
+sub-steps. `scripts/lockproof_gen.py` generates the per-action, per-conjunct
+structure and is the place to add them.
+
+TLAPS 1.6.0-pre needs glibc 2.38; `scripts/tlaps.sh` runs it in an Ubuntu 24.04
+container when the host's glibc is older.
+
 ## What found what
 
 | Bug | Found by |
@@ -132,6 +216,7 @@ P1 to P13 in a way a user would notice, and all 20 are caught.
 | [session-monitor-dies-on-release-race](../bugs/session-monitor-dies-on-release-race.md) | Fray |
 | [update-acquire-keeps-old-data](../bugs/update-acquire-keeps-old-data.md) | simulation, calm seed 4 (P12, added after PIT) |
 | [readme-clock-skew-claim](../bugs/readme-clock-skew-claim.md) | spec review, confirmed by drift mode |
+| [shorter-heartbeat-lease-overlap](../bugs/shorter-heartbeat-lease-overlap.md) | TLC on the TLA+ model, then a scenario on the real client |
 
 Also fixed: a pre-existing timing flake in
 `AmazonDynamoDBLockClientTest#acquireLock_withReentrantFalse_failsIfHoldingLock`
@@ -142,8 +227,11 @@ Also fixed: a pre-existing timing flake in
 - The fake encodes beliefs about DynamoDB and the SDK. The contract test checks
   the table semantics against DynamoDB Local, not the SDK's retry behavior, which
   is modeled from its documentation.
-- The simulation samples schedules; it proves nothing. Model checking (TLA+) and
-  proof are the next phases.
+- The simulation samples schedules. TLC is exhaustive only for small models, and
+  the TLAPS proof is not finished.
+- Trace validation checks the logged steps. Client logic that leaves no trace
+  (the session monitor, `hasLock`, data) is checked by the simulation's oracle,
+  not by the model.
 - Session-monitor callbacks run on a platform thread outside the simulation, so
   the simulation checks only that monitors run without errors, not when the
   callback fires.

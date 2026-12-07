@@ -66,7 +66,8 @@ threads using one client at once.
 **P1. Mutual exclusion.** For each lock, at most one live handle exists at any
 moment, across all clients and threads.
 *Source:* the library's purpose; class Javadoc examples. *Checked:* sim (after
-every step), scenario. *Needs:* A1 to A7.
+every step), scenario, TLC (`MutualExclusion` in `verification/tla`), trace
+validation; TLAPS proof in progress. *Needs:* A1 to A7.
 
 **P2. Release frees the lock.** If `releaseLock` returns `true` (without
 `bestEffort`), the handle is expired from then on, and the lock is released or

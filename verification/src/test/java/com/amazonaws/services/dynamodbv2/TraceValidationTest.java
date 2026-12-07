@@ -46,7 +46,7 @@ class TraceValidationTest {
         final Path tla = Paths.get("tla").toAbsolutePath();
         final Path states = Files.createTempDirectory("tlc-states-");
         final ProcessBuilder pb = new ProcessBuilder(Paths.get(System.getProperty("java.home"), "bin", "java").toString(),
-            "-XX:+UseParallelGC", "-cp", tlaJars(), "tlc2.TLC", "-deadlock", "-workers", "1", "-metadir", states.toString(),
+            "-XX:+UseParallelGC", "-cp", tlaJars(), "tlc2.TLC", "-noGenerateSpecTE", "-deadlock", "-workers", "1", "-metadir", states.toString(),
             "-config", "LockTrace.cfg", "LockTrace")
             .directory(tla.toFile()).redirectErrorStream(true).redirectOutput(out.toFile());
         pb.environment().put("TRACE", log.toAbsolutePath().toString());

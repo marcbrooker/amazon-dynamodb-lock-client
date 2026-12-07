@@ -1,2 +1,4 @@
+.tlacache/
 states/
 *.out
+*_TTrace_*
