@@ -236,6 +236,59 @@ class BugScenarioTest {
         });
     }
 
+    /**
+     * bugs/session-monitor-misses-short-lease.md (Specular D-10): after a heartbeat shortens the lease below the monitor's
+     * safe time, the lock must not run out without its danger-zone callback.
+     */
+    @Test
+    void aLeaseShortenedBelowTheSafeTimeStillWarns() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1, false);
+            final int[] fired = {0};
+            final LockItem held = acquire(c0, SimHarness.options("k")
+                .withSessionMonitor(SimHarness.LEASE * 8 / 10, Optional.of(() -> fired[0]++)).build());
+            c0.sendHeartbeat(SendHeartbeatOptions.builder(held).withLeaseDurationToEnsure(SimHarness.LEASE * 3 / 10)
+                .withTimeUnit(java.util.concurrent.TimeUnit.MILLISECONDS).build()); // a heartbeat with a short lease
+            assertEquals(SimHarness.LEASE * 3 / 10, held.getLeaseDuration());
+            h.sleep(SimHarness.LEASE * 4 / 10); // no more heartbeats: the short lease runs out
+            assertTrue(held.isExpired());
+            assertEquals(1, fired[0], "the lock was lost without a danger-zone callback");
+        });
+    }
+
+    /**
+     * bugs/second-release-rewrites-data.md (Specular D-14): releasing an already released handle again, with new data,
+     * must not change the released lock's data under a consistent acquirer, which then inherits the wrong data.
+     */
+    @Test
+    void releasingAReleasedHandleAgainDoesNotChangeItsData() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(1);
+            final AmazonDynamoDBLockClient c1 = h.client(2);
+            final LockItem first = acquire(c0, SimHarness.options("k").withDeleteLockOnRelease(false).build());
+            assertTrue(c0.releaseLock(ReleaseLockOptions.builder(first).withDeleteLock(false)
+                .withData(java.nio.ByteBuffer.wrap("d1".getBytes(java.nio.charset.StandardCharsets.UTF_8))).build()));
+            // c1 reads (sees d1); its write is lost once and resent, landing after c0's second release.
+            h.connection(1).script(SimDynamoDb.Fault.NONE, SimDynamoDb.Fault.DROP_REQUEST, SimDynamoDb.Fault.NONE);
+            final LockItem[] got = new LockItem[1];
+            final boolean[] done = {false};
+            h.world.startActor("c1", () -> {
+                got[0] = acquire(c1, SimHarness.options("k").withReplaceData(false).withAcquireReleasedLocksConsistently(true)
+                    .build());
+                done[0] = true;
+            });
+            h.sleep(10);
+            final boolean again = c0.releaseLock(ReleaseLockOptions.builder(first).withDeleteLock(false)
+                .withData(java.nio.ByteBuffer.wrap("d2".getBytes(java.nio.charset.StandardCharsets.UTF_8))).build());
+            while (!done[0]) {
+                h.sleep(5);
+            }
+            final String expected = again ? "d2" : "d1"; // the data of the last release that said it took effect
+            final String inherited = java.nio.charset.StandardCharsets.UTF_8.decode(got[0].getData().get().duplicate()).toString();
+            assertEquals(expected, inherited, "the second release returned " + again + " but c1 inherited " + inherited);
+        });
+    }
+
     /** bugs/close-races.md (Specular D-6): an acquire that finishes during close() must not leave a held lock. */
     @Test
     void anAcquireThatFinishesDuringCloseDoesNotLeaveAHeldLock() {

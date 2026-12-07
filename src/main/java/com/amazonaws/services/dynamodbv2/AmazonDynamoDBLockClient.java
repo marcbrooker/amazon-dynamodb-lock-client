@@ -241,6 +241,11 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
     private final ConcurrentHashMap<String, Thread> sessionMonitors;
     private final Optional<Thread> backgroundThread;
     private final Function<String, ThreadFactory> namedThreadCreator;
+
+    /* The client's thread factory for a named thread; LockItem uses it for session-monitor callbacks. */
+    ThreadFactory threadFactoryFor(final String name) {
+        return this.namedThreadCreator.apply(name);
+    }
     private volatile boolean shuttingDown = false;
     /* The source of time and waiting; package-private so LockItem can read the same clock. */
     final LockClock clock;
@@ -982,6 +987,11 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
         }
 
         synchronized (lockItem) {
+            if (lockItem.isReleased()) {
+                // Already released by an earlier call that succeeded. Writing again would change a released lock
+                // (its data, with the same RVN) that another client may be acquiring.
+                return false;
+            }
             try {
                 // Always remove the heartbeat for the lock. The
                 // caller's intention is to release the lock. Stopping the
@@ -1341,7 +1351,11 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
             if (lockItem.isExpired() || !lockItem.getOwnerName().equals(this.ownerName) || lockItem.isReleased()
                 || lockItem.isRelinquished()) {
                 this.removeLock(lockItem);
-                this.removeKillSessionMonitor(lockItem);
+                // A release that failed keeps its session monitor on purpose (see releaseLock); leave it to the
+                // caller. Otherwise stop the monitor of this abandoned acquisition.
+                if (!lockItem.isRelinquished() || lockItem.isReleased()) {
+                    this.removeKillSessionMonitor(lockItem);
+                }
                 throw new LockNotGrantedException("Cannot send heartbeat because lock is not granted");
             }
 
@@ -1441,7 +1455,8 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                 logger.debug("Someone else acquired the lock, so we will stop heartbeating it", conditionalCheckFailedException);
                 this.removeLock(lockItem);
                 // The lock was stolen, which can only happen after the lease lapsed, so the danger-zone callback has
-                // already had its chance to fire. Stop the monitor so it cannot fire later for this dead acquisition.
+                // already had its chance to fire (the danger zone starts no later than the lease's end). Stop the
+                // monitor so it cannot fire later for this dead acquisition.
                 this.removeKillSessionMonitor(lockItem);
                 throw new LockNotGrantedException("Someone else acquired the lock, so we will stop heartbeating it", conditionalCheckFailedException);
             } catch (AwsServiceException awsServiceException) {
@@ -1710,7 +1725,8 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                 try {
                     final long millisUntilDangerZone = lock.millisecondsUntilDangerZoneEntered();
                     if (millisUntilDangerZone > 0) {
-                        clock.sleep(millisUntilDangerZone);
+                        // Wake at least once per heartbeat period: a heartbeat may shorten the lease meanwhile.
+                        clock.sleep(Math.min(millisUntilDangerZone, Math.max(1, heartbeatPeriodInMilliseconds)));
                     } else {
                         lock.runSessionMonitor();
                         // Only remove this thread's own entry: a newer acquisition may have registered its own monitor

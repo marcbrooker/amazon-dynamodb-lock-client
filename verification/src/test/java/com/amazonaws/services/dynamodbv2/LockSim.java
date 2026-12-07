@@ -81,6 +81,8 @@ final class LockSim {
         long releaseFalseButApplied;
         /** releaseLock returned false after its write applied and another client then took the lock (ambiguous). */
         long releaseFalseRaced;
+        /** Acquires with acquireReleasedLocksConsistently = false that kept older data than the lock had (documented). */
+        long staleDataInherited;
         long acquireFailed;
         /** Acquisitions that waited at least a lease: taking over a lock nobody released. */
         long steals;
@@ -98,7 +100,7 @@ final class LockSim {
         @Override
         public String toString() {
             return "acquired=" + acquired + " released=" + released + " releaseFalse=" + releaseFalse + " releaseThrew="
-                + releaseThrew + " releaseFalseButApplied=" + releaseFalseButApplied + " releaseFalseRaced=" + releaseFalseRaced
+                + releaseThrew + " releaseFalseButApplied=" + releaseFalseButApplied + " releaseFalseRaced=" + releaseFalseRaced + " staleDataInherited=" + staleDataInherited
                 + " acquireFailed=" + acquireFailed + " steals=" + steals + " heartbeatsLost=" + heartbeatsLost
                 + " staleOps=" + staleOps + " crashes=" + crashes + " callbacks=" + callbacks;
         }
@@ -113,6 +115,17 @@ final class LockSim {
         /* The RVN the acquire wrote: the start of this acquisition's RVN chain in the table. */
         final String acquireRvn;
         boolean releaseCalled;
+        /* Session monitor: safe time (or -1 if none), callbacks fired, and how releaseLock ended (null: not called). */
+        long monitorSafe = -1;
+        int callbacks;
+        String releaseResult;
+
+        /* Records how a release ended; one that returned (true or false) stays the result if the handle is released again. */
+        void setRelease(final String result) {
+            if (this.releaseResult == null || "threw".equals(this.releaseResult)) {
+                this.releaseResult = result;
+            }
+        }
 
         Held(final int client, final LockItem item, final String key, final long acquiredAt) {
             this.client = client;
@@ -395,13 +408,11 @@ final class LockSim {
         if (this.world.chance(0.5)) {
             o.withData(ByteBuffer.wrap(("d" + c + "@" + this.world.now()).getBytes(StandardCharsets.UTF_8)));
         }
+        final Held[] monitored = new Held[1];
+        long safe = -1;
         if (!badMonitor && this.config.sessionMonitors && this.world.chance(0.5)) {
-            final long safe = this.world.between(this.config.heartbeatPeriod + 1, this.config.lease - 1);
-            o.withSessionMonitor(safe, Optional.of(() -> {
-                synchronized (this.stats) {
-                    this.stats.callbacks++;
-                }
-            }));
+            safe = this.world.between(this.config.heartbeatPeriod + 1, this.config.lease - 1);
+            o.withSessionMonitor(safe, Optional.of(() -> callbackFired(monitored[0])));
         }
         final AcquireLockOptions options = o.build();
         final long start = this.world.now();
@@ -445,6 +456,8 @@ final class LockSim {
                     + item.getAdditionalAttributes() + ", record " + rec));
             }
             final Held h = new Held(c, item, keyId(pk), this.world.now());
+            h.monitorSafe = safe;
+            monitored[0] = h;
             this.held.add(h);
             this.byItem.put(item, h);
             this.stats.acquired++;
@@ -527,6 +540,35 @@ final class LockSim {
         }
         if (record != null && !record.get("ownerName").s().equals(item.getOwnerName())) {
             this.world.fail(new AssertionError("P12: acquired record has owner " + record.get("ownerName").s()));
+        }
+        // P19: an acquire that keeps the existing data (replaceData = false) of a released lock, with
+        // acquireReleasedLocksConsistently, keeps the data that lock held when it took it, not older data.
+        final Map<String, AttributeValue> prior = this.table.before(this.table.id(key(item.getPartitionKey())));
+        if (record != null && prior != null && prior.containsKey("isReleased") && !options.getReplaceData()
+            && recordData(prior).isPresent() && !recordData(record).equals(recordData(prior))) {
+            if (options.getAcquireReleasedLocksConsistently()) {
+                this.world.fail(new AssertionError("P19: a consistent acquire of a released lock replaced its data "
+                    + recordData(prior) + " with " + recordData(record)));
+            } else {
+                this.stats.staleDataInherited++;
+            }
+        }
+    }
+
+    /* A session monitor callback ran (on a simulated thread). P9: once per acquisition, never after a release. */
+    private void callbackFired(final Held h) {
+        synchronized (this.stats) {
+            this.stats.callbacks++;
+        }
+        if (h == null) {
+            return; // fired before acquireLock returned
+        }
+        h.callbacks++;
+        this.world.trace("callback " + h);
+        if (h.callbacks > 1) {
+            this.world.fail(new AssertionError("P9: a session monitor callback ran " + h.callbacks + " times for " + h));
+        } else if ("true".equals(h.releaseResult)) {
+            this.world.fail(new AssertionError("P9: a session monitor callback ran after releaseLock returned true: " + h));
         }
     }
 
@@ -654,6 +696,9 @@ final class LockSim {
         try {
             this.world.trace("release " + h + " delete=" + delete);
             final boolean ok = client.releaseLock(o.build());
+            if (h != null) {
+                h.setRelease(ok ? "true" : "false");
+            }
             this.world.trace("release " + h + " -> " + ok);
             final SimDynamoDb conn = this.connections.get(c);
             if (ok) {
@@ -701,6 +746,9 @@ final class LockSim {
                 this.world.fail(new AssertionError("releaseLock threw an unexpected exception", e));
             }
             this.stats.releaseThrew++;
+            if (h != null) {
+                h.setRelease("threw");
+            }
             this.world.trace("release " + h + " threw " + e.getClass().getSimpleName());
             if (bestEffort) {
                 // ReleaseLockOptions.withBestEffort: "any exception when calling DynamoDB will be ignored".
@@ -734,6 +782,9 @@ final class LockSim {
                         .withData(ByteBuffer.wrap(("rel2-" + c + "@" + this.world.now()).getBytes(StandardCharsets.UTF_8))).build());
                 this.world.trace("stale release -> " + ok);
                 if (h != null) {
+                    h.setRelease(ok ? "true" : "false");
+                }
+                if (h != null) {
                     h.releaseCalled = true;
                 }
             } else if (r < 0.7) {
@@ -742,6 +793,9 @@ final class LockSim {
                 }
                 this.world.trace("stale close " + h);
                 item.close();
+                if (h != null) {
+                    h.setRelease("close"); // LockItem.close() returns nothing; treat it as a completed release
+                }
                 if (h != null) {
                     h.releaseCalled = true;
                 }
@@ -755,6 +809,9 @@ final class LockSim {
                 this.world.fail(new AssertionError("stale-handle operation threw an unexpected exception", e));
             }
             this.world.trace("stale op threw " + e.getClass().getSimpleName());
+            if (h != null && h.releaseCalled) {
+                h.setRelease("threw");
+            }
         }
         check();
     }
@@ -817,6 +874,28 @@ final class LockSim {
             }
             if (broken != null) {
                 this.world.fail(new AssertionError("P18: after close() of c" + c + ", " + broken));
+                return;
+            }
+        }
+        // P9: a lock whose lease ran out without a release (or after a release that threw, which deliberately keeps
+        // the monitor) had its danger-zone callback first. Timing uses the lease, not isExpired(), which a release
+        // makes true at once.
+        for (final Held h : this.held) {
+            if (h.monitorSafe < 0 || h.callbacks > 0 || this.closing[h.client]
+                || (h.releaseResult != null && !"threw".equals(h.releaseResult))) {
+                continue;
+            }
+            boolean superseded = false; // a newer acquisition of the key by this client replaces the monitor, by design
+            for (final Held n : this.held) {
+                superseded |= n != h && n.client == h.client && n.key.equals(h.key) && n.acquiredAt > h.acquiredAt;
+            }
+            if (superseded) {
+                continue;
+            }
+            final long sinceRenewal = this.clocks.get(h.client).millisecondTime() - h.item.getLookupTime();
+            if (sinceRenewal > h.item.getLeaseDuration()) {
+                this.world.fail(new AssertionError("P9: the lease ran out (" + sinceRenewal + " ms since renewal, lease "
+                    + h.item.getLeaseDuration() + ", safe time " + h.monitorSafe + ") and the session monitor never warned: " + h));
                 return;
             }
         }

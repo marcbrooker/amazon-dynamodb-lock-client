@@ -36,6 +36,7 @@ class LockSimTest {
             total.releaseThrew += s.releaseThrew;
             total.releaseFalseButApplied += s.releaseFalseButApplied;
             total.releaseFalseRaced += s.releaseFalseRaced;
+            total.staleDataInherited += s.staleDataInherited;
             total.acquireFailed += s.acquireFailed;
             total.steals += s.steals;
             total.heartbeatsLost += s.heartbeatsLost;

@@ -23,7 +23,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 
 /**
@@ -48,9 +47,19 @@ public class LockItem implements Closeable {
     // item, even if the release failed, so the item counts as expired. Unlike isReleased, it does not stop a session
     // monitor that is still running.
     private volatile boolean relinquished;
-    private final AtomicLong lookupTime;
+    /* When the lease started and how long it is, swapped as one value so that a reader never sees half an update. */
+    private static final class Lease {
+        final long lookupTime;
+        final long duration;
+
+        Lease(final long lookupTime, final long duration) {
+            this.lookupTime = lookupTime;
+            this.duration = duration;
+        }
+    }
+
+    private final java.util.concurrent.atomic.AtomicReference<Lease> lease;
     private final StringBuffer recordVersionNumber;
-    private final AtomicLong leaseDuration;
     private final Map<String, AttributeValue> additionalAttributes;
 
     private final Optional<SessionMonitor> sessionMonitor;
@@ -95,8 +104,7 @@ public class LockItem implements Closeable {
         this.ownerName = ownerName;
         this.deleteLockItemOnClose = deleteLockItemOnClose;
 
-        this.leaseDuration = new AtomicLong(leaseDuration);
-        this.lookupTime = new AtomicLong(lastUpdatedTimeInMilliseconds);
+        this.lease = new java.util.concurrent.atomic.AtomicReference<>(new Lease(lastUpdatedTimeInMilliseconds, leaseDuration));
         this.recordVersionNumber = new StringBuffer(recordVersionNumber);
         this.isReleased = isReleased;
         this.sessionMonitor = sessionMonitor;
@@ -155,7 +163,7 @@ public class LockItem implements Closeable {
      * @return The last time this lock was updated
      */
     public long getLookupTime() {
-        return this.lookupTime.get();
+        return this.lease.get().lookupTime;
     }
 
     /**
@@ -175,7 +183,7 @@ public class LockItem implements Closeable {
      * @return the lease duration of this lock item
      */
     public long getLeaseDuration() {
-        return this.leaseDuration.get();
+        return this.lease.get().duration;
     }
 
     /**
@@ -213,7 +221,7 @@ public class LockItem implements Closeable {
         return String
             .format("LockItem{Partition Key=%s, Sort Key=%s, Owner Name=%s, Lookup Time=%d, Lease Duration=%d, "
                     + "Record Version Number=%s, Delete On Close=%s, Data=%s, Is Released=%s}",
-                this.partitionKey, this.sortKey, this.ownerName, this.lookupTime.get(), this.leaseDuration.get(), this.recordVersionNumber, this.deleteLockItemOnClose,
+                this.partitionKey, this.sortKey, this.ownerName, this.lease.get().lookupTime, this.lease.get().duration, this.recordVersionNumber, this.deleteLockItemOnClose,
                 dataString, this.isReleased);
     }
 
@@ -249,7 +257,8 @@ public class LockItem implements Closeable {
         if (this.isReleased || this.relinquished) {
             return true;
         }
-        return this.now() - this.lookupTime.get() > this.leaseDuration.get();
+        final Lease l = this.lease.get();
+        return this.now() - l.lookupTime > l.duration;
     }
 
     /**
@@ -318,10 +327,7 @@ public class LockItem implements Closeable {
      * Makes this item expire no later than the given time (on the owning client's clock). Never extends it.
      */
     void shortenExpiryTo(final long latestExpiry) {
-        final long lookup = this.lookupTime.get();
-        if (latestExpiry < lookup + this.leaseDuration.get()) {
-            this.leaseDuration.set(latestExpiry - lookup);
-        }
+        this.lease.updateAndGet(l -> latestExpiry < l.lookupTime + l.duration ? new Lease(l.lookupTime, latestExpiry - l.lookupTime) : l);
     }
 
     void relinquish() {
@@ -370,7 +376,8 @@ public class LockItem implements Closeable {
             throw new LockNotGrantedException("Lock is released");
         }
         final long leaseDurationToEnsureInMilliseconds = timeUnit.toMillis(leaseDurationToEnsure);
-        if (this.leaseDuration.get() - (this.now() - this.lookupTime.get()) <= leaseDurationToEnsureInMilliseconds) {
+        final Lease l = this.lease.get();
+        if (l.duration - (this.now() - l.lookupTime) <= leaseDurationToEnsureInMilliseconds) {
             this.client.sendHeartbeat(SendHeartbeatOptions.builder(this).withLeaseDurationToEnsure(leaseDurationToEnsure).withTimeUnit(timeUnit).build());
         }
     }
@@ -400,8 +407,7 @@ public class LockItem implements Closeable {
          * old one (e.g. clearing the RVN with ""), as it leaves the old value's trailing characters in place. */
         this.recordVersionNumber.setLength(0);
         this.recordVersionNumber.append(recordVersionNumber);
-        this.lookupTime.set(lastUpdateOfLock);
-        this.leaseDuration.set(leaseDurationToEnsureInMilliseconds);
+        this.lease.set(new Lease(lastUpdateOfLock, leaseDurationToEnsureInMilliseconds));
     }
 
     /*
@@ -418,7 +424,7 @@ public class LockItem implements Closeable {
      * @param lastUpdateOfLock - Time to update the lock with
      */
     public void updateLookUpTime(final long lastUpdateOfLock) {
-        this.lookupTime.set(lastUpdateOfLock);
+        this.lease.updateAndGet(l -> new Lease(lastUpdateOfLock, l.duration));
     }
 
     /*
@@ -464,7 +470,12 @@ public class LockItem implements Closeable {
         if (this.isReleased) {
             throw new IllegalStateException("Lock is already released");
         }
-        return this.sessionMonitor.get().millisecondsUntilLeaseEntersDangerZone(this.getLookupTime(), this.now());
+        // A heartbeat can store a lease shorter than the monitor's safe time; the lock is then lost before the
+        // danger zone. Enter it no later than the lease's end, so the callback still warns.
+        final Lease l = this.lease.get();
+        final long untilDangerFromLease = this.sessionMonitor.get().millisecondsUntilLeaseEntersDangerZone(l.lookupTime, this.now());
+        final long untilExpiry = l.lookupTime + l.duration - this.now();
+        return Math.min(untilDangerFromLease, untilExpiry);
     }
 
     /**
@@ -501,6 +512,10 @@ public class LockItem implements Closeable {
         if (!this.sessionMonitor.isPresent()) {
             throw new SessionMonitorNotSetException("Can't run callback without first setting SessionMonitor");
         }
-        this.sessionMonitor.get().runCallback();
+        if (this.client == null) {
+            this.sessionMonitor.get().runCallback();
+        } else {
+            this.sessionMonitor.get().runCallback(this.client.threadFactoryFor(getUniqueIdentifier() + "-sessionCallback"));
+        }
     }
 }

@@ -84,8 +84,16 @@ final class SessionMonitor {
      * Creates a daemon thread which will run the callback.
      */
     public void runCallback() {
+        runCallback(Thread::new);
+    }
+
+    /*
+     * As above, with the thread made by the given factory (the lock client's, so that tests can run it on simulated
+     * time). Package-private.
+     */
+    void runCallback(final java.util.concurrent.ThreadFactory threadFactory) {
         if (this.callback.isPresent()) {
-            final Thread t = new Thread(this.callback.get());
+            final Thread t = threadFactory.newThread(this.callback.get());
             t.setDaemon(true);
             t.start();
         }

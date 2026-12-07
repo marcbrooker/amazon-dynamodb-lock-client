@@ -68,6 +68,68 @@ class LockClientFrayTest {
         }
     }
 
+    /** A clock that reads a different time on each named thread; others read the default. */
+    static final class ThreadClock implements LockClock {
+        final java.util.concurrent.ConcurrentHashMap<String, Long> byThread = new java.util.concurrent.ConcurrentHashMap<>();
+        volatile long otherwise;
+
+        @Override
+        public long millisecondTime() {
+            return this.byThread.getOrDefault(Thread.currentThread().getName(), this.otherwise);
+        }
+
+        @Override
+        public void sleep(final long milliseconds) throws InterruptedException {
+            if (Thread.interrupted()) {
+                throw new InterruptedException();
+            }
+            Thread.yield();
+        }
+    }
+
+    /**
+     * bugs/isexpired-torn-read.md (Specular D-12): a heartbeat that shortens the lease updates the lookup time and the
+     * lease in two steps; a reader in between combines the new lookup time with the old, longer lease and sees a live
+     * lock whose every consistent view is expired.
+     * <p>
+     * Times: lookup 1000, lease 650 (expiry 1650). The heartbeat, at 1500, asks for lease 100 (expiry 1600). The reader
+     * reads at 1700: expired in the old view (1650), the shortened view (1600) and the new one (1600). Only the torn
+     * view, lookup 1500 with the shortened lease 600 (expiry 2100), is live.
+     */
+    @FrayTest(iterations = 2000)
+    void isExpiredNeverSeesHalfAnUpdate() throws Exception {
+        final SimDynamoDb.Table table = new SimDynamoDb.Table(LockSim.TABLE, LockSim.PK, null);
+        final ThreadClock clock = new ThreadClock();
+        clock.otherwise = 1000;
+        final AtomicInteger rvn = new AtomicInteger();
+        final AmazonDynamoDBLockClient c = new AmazonDynamoDBLockClient(
+            AmazonDynamoDBLockClientOptions.builder(new SimDynamoDb(table), table.name).withOwnerName("a")
+                .withPartitionKeyName(LockSim.PK).withLeaseDuration(1000L).withHeartbeatPeriod(10L)
+                .withTimeUnit(TimeUnit.MILLISECONDS).withCreateHeartbeatBackgroundThread(false).withClock(clock)
+                .withRecordVersionNumberGenerator(() -> "a-" + rvn.getAndIncrement()).build());
+        final LockItem item = c.acquireLock(AcquireLockOptions.builder("k").withTimeUnit(TimeUnit.MILLISECONDS).build());
+        c.sendHeartbeat(SendHeartbeatOptions.builder(item).withLeaseDurationToEnsure(650L).withTimeUnit(TimeUnit.MILLISECONDS).build());
+        clock.byThread.put("heartbeater", 1500L);
+        clock.byThread.put("reader", 1700L);
+        final List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+        final boolean[] sawLive = {false};
+        final Thread h = new Thread(() -> {
+            try {
+                c.sendHeartbeat(SendHeartbeatOptions.builder(item).withLeaseDurationToEnsure(100L)
+                    .withTimeUnit(TimeUnit.MILLISECONDS).build());
+            } catch (final Throwable t) {
+                errors.add(t);
+            }
+        }, "heartbeater");
+        final Thread r = new Thread(() -> sawLive[0] = !item.isExpired(), "reader");
+        h.start();
+        r.start();
+        join(h, r);
+        assertTrue(errors.isEmpty(), "heartbeat threw: " + errors);
+        assertTrue(!sawLive[0], "isExpired() read the new lookup time with the old lease and reported a dead lock live");
+        c.close();
+    }
+
     /**
      * P9/P10: release racing the session monitor of the same lock, with the lock already in its danger zone. The
      * monitor thread must either fire the callback or be stopped; it must not die with an exception.
