@@ -86,6 +86,7 @@ import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.TableDescription;
 import software.amazon.awssdk.services.dynamodb.model.TableStatus;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse;
 
 
 /**
@@ -932,9 +933,11 @@ public class AmazonDynamoDBLockClientTest {
     public void releaseLock_onStaleItem_keepsNewerLockForSameKey() throws InterruptedException {
         AmazonDynamoDBLockClient client = getLockClient();
         when(dynamodb.getItem(ArgumentMatchers.<GetItemRequest>any())).thenReturn(GetItemResponse.builder().build());
-        when(dynamodb.deleteItem(ArgumentMatchers.<DeleteItemRequest>any()))
-            .thenReturn(DeleteItemResponse.builder().build())
+        // releaseLock marks the item released (UpdateItem) before deleting it: the stale release's update fails.
+        when(dynamodb.updateItem(ArgumentMatchers.<UpdateItemRequest>any()))
+            .thenReturn(UpdateItemResponse.builder().build())
             .thenThrow(ConditionalCheckFailedException.builder().message("stale").build());
+        when(dynamodb.deleteItem(ArgumentMatchers.<DeleteItemRequest>any())).thenReturn(DeleteItemResponse.builder().build());
         LockItem first = client.acquireLock(AcquireLockOptions.builder("k").build());
         assertTrue(client.releaseLock(first));
         LockItem second = client.acquireLock(AcquireLockOptions.builder("k").build());
@@ -987,7 +990,7 @@ public class AmazonDynamoDBLockClientTest {
     public void releaseLock_whenConditionFails_itemIsExpired() throws InterruptedException {
         AmazonDynamoDBLockClient client = getLockClient();
         when(dynamodb.getItem(ArgumentMatchers.<GetItemRequest>any())).thenReturn(GetItemResponse.builder().build());
-        when(dynamodb.deleteItem(ArgumentMatchers.<DeleteItemRequest>any()))
+        when(dynamodb.updateItem(ArgumentMatchers.<UpdateItemRequest>any()))
             .thenThrow(ConditionalCheckFailedException.builder().message("gone").build());
         LockItem item = client.acquireLock(AcquireLockOptions.builder("k").build());
         assertFalse(client.releaseLock(item));

@@ -118,6 +118,23 @@ class BugScenarioTest {
         });
     }
 
+    /**
+     * bugs/release-returns-false-after-retried-delete.md: a delete-release whose first attempt was applied and whose
+     * response was lost must still report success.
+     */
+    @Test
+    void aRetriedReleaseThatAlreadyDeletedReturnsTrue() {
+        SimHarness.run(h -> {
+            final AmazonDynamoDBLockClient c0 = h.client(2);
+            final LockItem held = acquire(c0, SimHarness.options("k").build());
+            // Old client: one delete (applied, answer lost), retried. New client: update (lost answer, retried), delete.
+            h.connection(0).script(SimDynamoDb.Fault.DROP_RESPONSE, SimDynamoDb.Fault.NONE,
+                SimDynamoDb.Fault.DROP_RESPONSE, SimDynamoDb.Fault.NONE);
+            assertTrue(c0.releaseLock(ReleaseLockOptions.builder(held).withDeleteLock(true).build()),
+                "releaseLock said someone else had the lock, but it released it");
+        });
+    }
+
     /** bugs/stale-handle-drops-newer-lock.md: the same through sendHeartbeat on the old handle. */
     @Test
     void heartbeatingAStaleHandleKeepsTheNewerLock() {

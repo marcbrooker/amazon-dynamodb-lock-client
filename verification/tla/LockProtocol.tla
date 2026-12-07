@@ -189,6 +189,7 @@ SendRel(a, h, kind) ==
 CondHolds(q) ==
     CASE q.kind = "acqNew" -> ~rec.ex
       [] q.kind = "acqRel" -> rec.ex /\ rec.rel /\ (q.cond = NoId \/ rec.rvn = q.cond)
+      [] q.kind = "del"    -> rec.ex /\ rec.rvn = q.cond /\ rec.rel   \* releaseLock marks released, then deletes
       [] OTHER             -> rec.ex /\ rec.rvn = q.cond
 
 Apply(i) ==

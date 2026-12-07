@@ -49,6 +49,7 @@ import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.http.HttpStatusCode;
 import software.amazon.awssdk.http.SdkHttpResponse;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
@@ -938,6 +939,9 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
      * <p>
      * Once this method is called, {@code lockItem.isExpired()} returns true and the item can no longer be
      * heartbeated, even if this method throws: the release may have taken effect in DynamoDB.
+     * <p>
+     * The lock is released by marking its item released. With {@code deleteLock}, the item is then deleted, a second
+     * write; if that delete fails, the release still stands and the item stays in the table marked released.
      *
      * @param lockItem The lock item to release
      * @return true if the lock is released, false otherwise
@@ -991,36 +995,52 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                 }
 
                 final Map<String, AttributeValue> key = getItemKeys(lockItem);
+                // Release by marking the item released first, even when it is to be deleted. Setting isReleased is
+                // idempotent, so an SDK retry of an applied attempt succeeds again instead of failing its condition,
+                // and a condition failure here really means someone else had the lock. (A single conditional delete
+                // could not tell: the retry of an applied delete fails its condition because the item is gone.)
+                final String updateExpression;
+                expressionAttributeNames.put(IS_RELEASED_PATH_EXPRESSION_VARIABLE, IS_RELEASED);
+                expressionAttributeValues.put(IS_RELEASED_VALUE_EXPRESSION_VARIABLE, IS_RELEASED_ATTRIBUTE_VALUE);
+                final Map<String, String> releaseNames = new HashMap<>(expressionAttributeNames);
+                final Map<String, AttributeValue> releaseValues = new HashMap<>(expressionAttributeValues);
+                if (data.isPresent() && !deleteLock) {
+                    updateExpression = UPDATE_IS_RELEASED_AND_DATA;
+                    releaseNames.put(DATA_PATH_EXPRESSION_VARIABLE, DATA);
+                    releaseValues.put(DATA_VALUE_EXPRESSION_VARIABLE, AttributeValue.builder().b(SdkBytes.fromByteBuffer(data.get())).build());
+                } else {
+                    updateExpression = UPDATE_IS_RELEASED;
+                }
+                final UpdateItemRequest updateItemRequest = UpdateItemRequest.builder()
+                        .tableName(this.tableName)
+                        .key(key)
+                        .updateExpression(updateExpression)
+                        .conditionExpression(conditionalExpression)
+                        .expressionAttributeNames(releaseNames)
+                        .expressionAttributeValues(releaseValues).build();
+
+                this.dynamoDB.updateItem(updateItemRequest);
+
                 if (deleteLock) {
+                    // The lock is released now; deleting the item is clean-up. Delete it only while it is still this
+                    // release's item: same RVN and still released.
                     final DeleteItemRequest deleteItemRequest = DeleteItemRequest.builder()
                             .tableName(tableName)
                             .key(key)
-                            .conditionExpression(conditionalExpression)
+                            .conditionExpression(conditionalExpression + " AND " + IS_RELEASED_PATH_EXPRESSION_VARIABLE + " = "
+                                + IS_RELEASED_VALUE_EXPRESSION_VARIABLE)
                             .expressionAttributeNames(expressionAttributeNames)
                             .expressionAttributeValues(expressionAttributeValues)
                             .build();
-
-                    this.dynamoDB.deleteItem(deleteItemRequest);
-                } else {
-                    final String updateExpression;
-                    expressionAttributeNames.put(IS_RELEASED_PATH_EXPRESSION_VARIABLE, IS_RELEASED);
-                    expressionAttributeValues.put(IS_RELEASED_VALUE_EXPRESSION_VARIABLE, IS_RELEASED_ATTRIBUTE_VALUE);
-                    if (data.isPresent()) {
-                        updateExpression = UPDATE_IS_RELEASED_AND_DATA;
-                        expressionAttributeNames.put(DATA_PATH_EXPRESSION_VARIABLE, DATA);
-                        expressionAttributeValues.put(DATA_VALUE_EXPRESSION_VARIABLE, AttributeValue.builder().b(SdkBytes.fromByteBuffer(data.get())).build());
-                    } else {
-                        updateExpression = UPDATE_IS_RELEASED;
+                    try {
+                        this.dynamoDB.deleteItem(deleteItemRequest);
+                    } catch (final ConditionalCheckFailedException e) {
+                        // Another client acquired the released lock first, or an earlier attempt of this delete
+                        // was applied. Either way the release stands.
+                        logger.debug("Released lock was not deleted: it changed or is already gone", e);
+                    } catch (final SdkException e) {
+                        logger.warn("Released lock was not deleted; it stays in the table marked released", e);
                     }
-                    final UpdateItemRequest updateItemRequest = UpdateItemRequest.builder()
-                            .tableName(this.tableName)
-                            .key(key)
-                            .updateExpression(updateExpression)
-                            .conditionExpression(conditionalExpression)
-                            .expressionAttributeNames(expressionAttributeNames)
-                            .expressionAttributeValues(expressionAttributeValues).build();
-
-                    this.dynamoDB.updateItem(updateItemRequest);
                 }
             } catch (final ConditionalCheckFailedException conditionalCheckFailedException) {
                 logger.debug("Someone else acquired the lock before you asked to release it", conditionalCheckFailedException);

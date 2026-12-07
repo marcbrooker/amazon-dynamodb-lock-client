@@ -78,10 +78,14 @@ expire", as its Javadoc says.
 
 **P3. `false` means someone else had it.** If `releaseLock` returns `false`, the
 lock was not this handle's to release (another owner or a newer RVN), and the
-call changed nothing in DynamoDB.
+call changed nothing in DynamoDB. One exception the client cannot see: if an
+attempt of the release was applied, another client acquired the freed lock, and
+the SDK then retried the release, the retry fails its condition and the answer
+is `false`. The handle is expired in every case (P4).
 *Source:* `releaseLock` Javadoc ("false if someone else already stole the lock").
-*Checked:* sim (report-only; see the open bug
-[release-returns-false-after-retried-delete](../bugs/release-returns-false-after-retried-delete.md)).
+*Checked:* sim (fails on `false` after an applied write unless another client
+wrote the lock since; counts that case as `releaseFalseRaced`), scenario. See
+[release-returns-false-after-retried-delete](../bugs/release-returns-false-after-retried-delete.md).
 
 **P4. A released handle stays dead.** Once `releaseLock` has been called on a
 handle, whatever it returned or threw, the handle is expired and cannot be

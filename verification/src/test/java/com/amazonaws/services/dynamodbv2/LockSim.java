@@ -72,6 +72,8 @@ final class LockSim {
         long releaseThrew;
         /** P3 violations (known bug, report-only by default). */
         long releaseFalseButApplied;
+        /** releaseLock returned false after its write applied and another client then took the lock (ambiguous). */
+        long releaseFalseRaced;
         long acquireFailed;
         /** Acquisitions that waited at least a lease: taking over a lock nobody released. */
         long steals;
@@ -89,7 +91,8 @@ final class LockSim {
         @Override
         public String toString() {
             return "acquired=" + acquired + " released=" + released + " releaseFalse=" + releaseFalse + " releaseThrew="
-                + releaseThrew + " releaseFalseButApplied=" + releaseFalseButApplied + " acquireFailed=" + acquireFailed + " steals=" + steals + " heartbeatsLost=" + heartbeatsLost
+                + releaseThrew + " releaseFalseButApplied=" + releaseFalseButApplied + " releaseFalseRaced=" + releaseFalseRaced
+                + " acquireFailed=" + acquireFailed + " steals=" + steals + " heartbeatsLost=" + heartbeatsLost
                 + " staleOps=" + staleOps + " crashes=" + crashes + " callbacks=" + callbacks;
         }
     }
@@ -597,10 +600,15 @@ final class LockSim {
                 this.stats.releaseFalse++;
                 // P3: false means someone else had the lock, so this call changed nothing.
                 if (conn.lastCallApplied()) {
-                    // Known: bugs/release-returns-false-after-retried-delete.md. Report-only unless -Dsim.strictP3=true.
-                    this.stats.releaseFalseButApplied++;
-                    if (Boolean.getBoolean("sim.strictP3")) {
+                    // bugs/release-returns-false-after-retried-delete.md. Since the fix, false after an applied attempt
+                    // happens only if another client wrote the lock between that attempt and the retry: the client
+                    // cannot tell that from "someone else had it first". If nobody else wrote it, false is a bug.
+                    final Map<String, AttributeValue> now = this.table.get(this.table.id(key(item.getPartitionKey())));
+                    if (now == null || rvn.equals(now.get("recordVersionNumber").s())) {
+                        this.stats.releaseFalseButApplied++;
                         this.world.fail(new AssertionError("P3: releaseLock returned false but its own write took effect: " + h));
+                    } else {
+                        this.stats.releaseFalseRaced++;
                     }
                 }
             }
