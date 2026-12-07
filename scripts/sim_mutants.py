@@ -55,9 +55,7 @@ MUTANTS = [
      [(CLIENT, UPDATE_WRITE, after_write(UPDATE_WRITE))]),
     ('heartbeat-lease-starts-after-write',
      'heartbeat counts the new lease from after the UpdateItem returns', 'P1 (lossy)',
-     [(CLIENT, '''                final long lastUpdateOfLock = this.clock.millisecondTime();
-                try {''', '''                try {'''),
-      (CLIENT, 'lockItem.updateRecordVersionNumber(recordVersionNumber, lastUpdateOfLock,',
+     [(CLIENT, 'lockItem.updateRecordVersionNumber(recordVersionNumber, lastUpdateOfLock,',
        'lockItem.updateRecordVersionNumber(recordVersionNumber, this.clock.millisecondTime(),')]),
     ('waiter-timer-starts-early',
      'a reader starts the lease timer a quarter lease before its read', 'P1',
