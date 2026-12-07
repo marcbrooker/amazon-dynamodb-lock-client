@@ -5,6 +5,8 @@
 #   scripts/check.sh --quick    # unit tests + simulation (300 seeds) + scenarios       ~2 min
 #   scripts/check.sh --full     # quick + integration and contract tests (Docker) + Fray + sim mutants
 #                               # + TLC (model and inductive invariant) + model mutants + trace validation + TLAPS   ~35 min
+#   scripts/check.sh --trace    # trace validation only: simulate TRACE_SEEDS (default 20) per mode, TLC checks each log   ~2 min
+#   TRACE=log.ndjson scripts/check.sh --trace   # check one existing log and show the first line the model rejects
 #   scripts/check.sh --all      # full + PIT mutation coverage                          ~55 min
 #
 # Needs JDK 11 for the original build (PowerMock does not run on newer JDKs) and JDK 24+ for verification/.
@@ -54,6 +56,32 @@ ddb_local_up() {
     sleep 5
 }
 ddb_local_down() { docker rm -f lock-check-ddblocal > /dev/null 2>&1 || true; }
+
+if [[ $mode == --trace ]]; then
+    # Trace validation only. One log: TRACE=path/to/log.ndjson. Otherwise simulate and check TRACE_SEEDS per mode.
+    if [[ -n ${TRACE:-} ]]; then
+        trace=$(cd "$(dirname "$TRACE")" && pwd)/$(basename "$TRACE")
+        out="$logs/trace.out"
+        (cd "$root/verification/tla" && TRACE=$trace "$jdk25/bin/java" -XX:+UseParallelGC \
+            -cp "$tlajars/tla2tools.jar:$tlajars/CommunityModules-deps.jar" tlc2.TLC -noGenerateSpecTE \
+            -deadlock -workers 1 -config LockTrace.cfg LockTrace > "$out" 2>&1) || true
+        if grep -q "Invariant NotDone is violated" "$out"; then
+            echo "accepted: $TRACE ($(wc -l < "$trace") lines)"
+            exit 0
+        fi
+        n=$(grep -o '"furthest line explained", [0-9]*' "$out" | grep -o '[0-9]*$' || echo 0)
+        echo "REJECTED: $TRACE; the model cannot take line $((n + 1)):"
+        sed -n "$((n + 1))p" "$trace"
+        [[ $n -gt 0 ]] && { echo "after line $n:"; sed -n "${n}p" "$trace"; }
+        echo "TLC output: $out"
+        exit 1
+    fi
+    step trace-validation      with25 mvn -B -q test -Dtest=TraceValidationTest -Dsim.groups=trace -Dsim.excludedGroups= \
+        -Dtla.jars="$tlajars" -Dsim.traceSeeds="${TRACE_SEEDS:-20}"
+    grep -h "trace validation:" "$logs/trace-validation.log" || true
+    echo "logs kept in $root/verification/target/tla-traces"
+    exit 0
+fi
 
 step unit-tests                with11 mvn -B -q clean test
 step simulation                with25 mvn -B -q test -Dsim.seeds="$seeds" \
