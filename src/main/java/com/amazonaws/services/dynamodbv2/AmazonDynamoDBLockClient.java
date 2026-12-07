@@ -1425,16 +1425,17 @@ public class AmazonDynamoDBLockClient implements Runnable, Closeable {
                             deleteData || options.getData().isPresent(), newData.orElse(null));
                         throw readFailed;
                     }
-                    if (current.isPresent() && current.get().equals(recordVersionNumber)) {
-                        // An SDK retry of this heartbeat: an earlier attempt of it was applied.
-                    } else if (current.isPresent() && lockItem.adoptUnansweredHeartbeat(current.get())) {
-                        // An earlier heartbeat of this item was applied although its call failed, so this one's
-                        // condition named an RVN that no longer exists. The item now carries that heartbeat's RVN and
-                        // lease (counted from when it was sent); heartbeat again from there.
-                        logger.debug("An earlier heartbeat that failed was applied; adopting its record version number");
-                        this.sendHeartbeat(options);
-                        return;
-                    } else {
+                    // If the item carries this request's RVN, an SDK retry of this heartbeat failed after an earlier
+                    // attempt of it was applied: the heartbeat succeeded.
+                    if (!(current.isPresent() && current.get().equals(recordVersionNumber))) {
+                        if (current.isPresent() && lockItem.adoptUnansweredHeartbeat(current.get())) {
+                            // An earlier heartbeat of this item was applied although its call failed, so this one's
+                            // condition named an RVN that no longer exists. The item now carries that heartbeat's RVN
+                            // and lease (counted from when it was sent); heartbeat again from there.
+                            logger.debug("An earlier heartbeat that failed was applied; adopting its record version number");
+                            this.sendHeartbeat(options);
+                            return;
+                        }
                         throw conditionalCheckFailedException;
                     }
                 } catch (final SdkException maybeApplied) {

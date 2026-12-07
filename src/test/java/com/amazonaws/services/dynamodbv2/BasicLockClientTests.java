@@ -35,6 +35,7 @@ import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
@@ -1160,8 +1161,10 @@ public class BasicLockClientTests extends InMemoryLockClientTester {
                 AmazonDynamoDBLockClientOptions.builder(dynamoDBMock, TABLE_NAME).withOwnerName(LOCALHOST).build());
 
         final LockItem item = client.acquireLock(ACQUIRE_LOCK_OPTIONS_TEST_KEY_1);
+        // releaseLock marks the item released (UpdateItem) before it deletes it, and that write is what fails here.
+        // (A failed clean-up delete afterwards does not fail the release: the lock is already released.)
         Mockito.doThrow(SdkClientException.builder().message("Client exception releasing lock").build())
-                .when(dynamoDBMock).deleteItem(Mockito.any(DeleteItemRequest.class));
+                .when(dynamoDBMock).updateItem(Mockito.any(UpdateItemRequest.class));
 
         client.releaseLock(item);
         client.close();
