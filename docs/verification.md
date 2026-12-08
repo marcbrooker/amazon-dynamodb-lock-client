@@ -97,7 +97,7 @@ Fray: 2000 interleavings for each of three tests. It found
 [session-monitor-dies-on-release-race](../bugs/session-monitor-dies-on-release-race.md)
 on the first iteration, which the simulation cannot reach.
 
-Hand-written mutants (`scripts/sim_mutants.py`): 20 of 20 caught. They cover
+Hand-written mutants (`scripts/sim_mutants.py`): 28 of 28 caught, including one that undoes each fix for a Specular candidate. They cover
 lease timing (a lease that starts after the write, a waiter timer that starts
 early, a doubled or halved lease), conditions without the RVN check, stealing
 without waiting, eventually consistent reads, a slow heartbeat thread, a released
@@ -194,7 +194,7 @@ confirms `Inv` holds in every reachable state of the small model.
 
 `LockProof.tla` is the TLAPS proof that `Inv` is inductive and implies
 `MutualExclusion`, for any number of clients, threads, requests and leases.
-**It is not finished.** Checked so far (125 obligations): the theorem's
+**It is not finished.** Checked so far (141 obligations): the theorem's
 structure, the initial state, stuttering, `Tick`, `SkipReadBack`, and the step
 from `Inv` to P1. The other nine action lemmas are `OMITTED`. The SMT backend
 times out on them as written, even on `Lose`, because of the size of the
