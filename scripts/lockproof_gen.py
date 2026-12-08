@@ -29,7 +29,25 @@ ACTIONS = [
     ('Apply', 'NEW i \\in Ids', 'Apply(i)', 'Apply, CondHolds'),
 ]
 
-OVERRIDES = {}  # (action, conjunct) -> proof text replacing the default "BY DEF ..."
+OVERRIDES = {
+    # Tick changes only `now`, so Adoptable is unchanged and a write past its expiry stays past it.
+    ('Tick', 'InvAdoptable'): '''    <2>1. rec' = rec /\\ req' = req /\\ hd' = hd /\\ rbWait' = rbWait /\\ next' = next /\\ now' = now + 1
+      BY DEF Tick
+    <2>2. ASSUME NEW i \\in Ids, Adoptable(i)', i \\in Sent'
+          PROVE (rec'.ex /\\ rec'.rvn = i /\\ ~rec'.rel) \\/ now' > ExpOf(i)' \\/ (req'[i].kind = "hb" /\\ hd'[req'[i].h].rlq)
+      <3>1. Adoptable(i) /\\ i \\in Sent
+        BY <2>1, <2>2 DEF Adoptable, Sent
+      <3>2. (rec.ex /\\ rec.rvn = i /\\ ~rec.rel) \\/ now > ExpOf(i) \\/ (req[i].kind = "hb" /\\ hd[req[i].h].rlq)
+        BY <3>1 DEF InvAdoptable
+      <3>3. req[i].st \\in Time /\\ req[i].lease \\in Leases /\\ now \\in Time
+        BY <3>1 DEF InvReq, TypeOK, Adoptable
+      <3>4. QED
+        BY <2>1, <3>2, <3>3 DEF ExpOf, Time
+    <2>3. Sent' \\subseteq Ids
+      BY <2>1 DEF Sent, TypeOK
+    <2>4. QED
+      BY <2>2, <2>3 DEF InvAdoptable''',
+}  # (action, conjunct) -> proof text replacing the default "BY DEF ..."
 
 HEADER = '''----------------------------- MODULE LockProof -----------------------------
 (***************************************************************************)

@@ -64,7 +64,22 @@ LEMMA TickStep == ASSUME Inv, Tick PROVE Inv'
   <1>13. InvExpiry'
     BY DEF InvExpiry, Tick, TypeOK, InvReq, InvActors, InvRec, InvObs, InvHandles, InvHandleOps, InvSteal, InvReplaced, InvStale, InvShrink, InvAhead, InvAdoptable, InvLive, Sent, Own, ExpOf, HExp, Adoptable, Live, Absent, NoReq, NoHandle, Ids, Time, NoId, NoTime, Kinds, Writes, Acquires, HandleOps, CondWrites, Idle, Min
   <1>14. InvAdoptable'
-    BY DEF InvAdoptable, Tick, TypeOK, InvReq, InvActors, InvRec, InvObs, InvHandles, InvHandleOps, InvSteal, InvReplaced, InvStale, InvShrink, InvAhead, InvExpiry, InvLive, Sent, Own, ExpOf, HExp, Adoptable, Live, Absent, NoReq, NoHandle, Ids, Time, NoId, NoTime, Kinds, Writes, Acquires, HandleOps, CondWrites, Idle, Min
+    <2>1. rec' = rec /\ req' = req /\ hd' = hd /\ rbWait' = rbWait /\ next' = next /\ now' = now + 1
+      BY DEF Tick
+    <2>2. ASSUME NEW i \in Ids, Adoptable(i)', i \in Sent'
+          PROVE (rec'.ex /\ rec'.rvn = i /\ ~rec'.rel) \/ now' > ExpOf(i)' \/ (req'[i].kind = "hb" /\ hd'[req'[i].h].rlq)
+      <3>1. Adoptable(i) /\ i \in Sent
+        BY <2>1, <2>2 DEF Adoptable, Sent
+      <3>2. (rec.ex /\ rec.rvn = i /\ ~rec.rel) \/ now > ExpOf(i) \/ (req[i].kind = "hb" /\ hd[req[i].h].rlq)
+        BY <3>1 DEF InvAdoptable
+      <3>3. req[i].st \in Time /\ req[i].lease \in Leases /\ now \in Time
+        BY <3>1 DEF InvReq, TypeOK, Adoptable
+      <3>4. QED
+        BY <2>1, <3>2, <3>3 DEF ExpOf, Time
+    <2>3. Sent' \subseteq Ids
+      BY <2>1 DEF Sent, TypeOK
+    <2>4. QED
+      BY <2>2, <2>3 DEF InvAdoptable
   <1>15. InvLive'
     BY DEF InvLive, Tick, TypeOK, InvReq, InvActors, InvRec, InvObs, InvHandles, InvHandleOps, InvSteal, InvReplaced, InvStale, InvShrink, InvAhead, InvExpiry, InvAdoptable, Sent, Own, ExpOf, HExp, Adoptable, Live, Absent, NoReq, NoHandle, Ids, Time, NoId, NoTime, Kinds, Writes, Acquires, HandleOps, CondWrites, Idle, Min
   <1>16. QED
